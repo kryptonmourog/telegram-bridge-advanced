@@ -33,6 +33,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -264,6 +265,9 @@ func (tc *TelegramClient) transferMediaToTelegram(ctx context.Context, content *
 		}
 	}
 	filename := content.GetFileName()
+	if content.MsgType == event.MsgAudio && content.MSC3245Voice != nil && filepath.Ext(filename) == "" {
+		filename += exmime.ExtensionFromMimetype(info.MimeType)
+	}
 	err := tc.main.Bridge.Bot.DownloadMediaToFile(ctx, content.URL, content.File, false, func(f *os.File) (err error) {
 		uploadFilename := f.Name()
 		if sticker && (info.MimeType == "image/png" || info.MimeType == "image/jpeg") {
