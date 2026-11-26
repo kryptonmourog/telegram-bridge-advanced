@@ -30,7 +30,7 @@ Go). Это основной репозиторий проекта: код мо�
 - Инструкция: [docs/INSTALL.ru.md](docs/INSTALL.ru.md) — ручная установка, роль matrix-docker-ansible-deploy,
   мост на отдельном сервере, настройки форка.
 - С matrix-docker-ansible-deploy: [telegram-bridge-advanced-ansible](https://github.com/kryptonmourog/telegram-bridge-advanced-ansible).
-- Образ: `ghcr.io/kryptonmourog/telegram-bridge-advanced:<версия>`, например `v0.2611.0-adv.1` (схема версий,
+- Образ: `ghcr.io/kryptonmourog/telegram-bridge-advanced:<версия>`, например `v0.2611.0-adv.2` (схема версий,
   обновление и возврат на upstream — в [инструкции](docs/INSTALL.ru.md#версии)).
 
 ## Проект

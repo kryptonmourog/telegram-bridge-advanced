@@ -1,3 +1,14 @@
+# v0.2611.0-adv.2
+
+* Fixed channel read receipts marking newer posts as read when the Matrix event
+  had no matching Telegram post.
+* Changed bridge-generated read receipts in Matrix channel rooms to private
+  receipts so they don't echo back to Telegram.
+* Retry photos rejected by Telegram with `IMAGE_PROCESS_FAILED` as documents.
+* Add a MIME-based extension to voice messages with extensionless filenames
+  so Telegram Desktop on Windows recognizes them as audio.
+* Build container images on native amd64 and arm64 runners.
+
 # v26.11
 
 * Added support for bridging polls.
