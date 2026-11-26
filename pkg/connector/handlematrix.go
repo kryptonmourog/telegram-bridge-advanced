@@ -607,14 +607,25 @@ func (tc *TelegramClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2
 			if viewLimitedTTL > 0 {
 				media.(interface{ SetTTLSeconds(int) }).SetTTLSeconds(viewLimitedTTL)
 			}
-			updates, err = tc.client.API().MessagesSendMedia(ctx, &tg.MessagesSendMediaRequest{
+			req := &tg.MessagesSendMediaRequest{
 				Peer:     peer,
 				Message:  message,
 				Entities: entities,
 				Media:    media,
 				ReplyTo:  replyTo,
 				RandomID: randomID,
-			})
+			}
+			updates, err = tc.client.API().MessagesSendMedia(ctx, req)
+			if photo, ok := media.(*tg.InputMediaUploadedPhoto); ok && viewLimitedTTL == 0 && tg.IsImageProcessFailed(err) {
+				req.Media = &tg.InputMediaUploadedDocument{
+					File:     photo.File,
+					MimeType: cmp.Or(msg.Content.GetInfo().MimeType, "application/octet-stream"),
+					Attributes: []tg.DocumentAttributeClass{
+						&tg.DocumentAttributeFilename{FileName: msg.Content.GetFileName()},
+					},
+				}
+				updates, err = tc.client.API().MessagesSendMedia(ctx, req)
+			}
 		case event.MsgLocation:
 			var uri GeoURI
 			uri, err = ParseGeoURI(msg.Content.GeoURI)
@@ -1137,6 +1148,15 @@ func (tc *TelegramClient) HandleMatrixReactionRemove(ctx context.Context, msg *b
 	return tc.humaniseSendError(err)
 }
 
+func isChannelPostReceipt(msg *bridgev2.MatrixReadReceipt, channelID int64) bool {
+	post := msg.ExactMessage
+	if msg.Implicit || msg.Receipt.IsThread() || post == nil || post.Room != msg.Portal.PortalKey || post.ThreadRoot != "" {
+		return false
+	}
+	postChannelID, postID, err := ids.ParseMessageID(post.ID)
+	return err == nil && postChannelID == channelID && postID > 0
+}
+
 func (tc *TelegramClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridgev2.MatrixReadReceipt) error {
 	if msg.Portal.RoomType == database.RoomTypeSpace {
 		return nil
@@ -1152,6 +1172,10 @@ func (tc *TelegramClient) HandleMatrixReadReceipt(ctx context.Context, msg *brid
 	}
 	if msg.Portal.Metadata.(*PortalMetadata).IsForumGeneral {
 		topicID = 1
+	}
+	if _, isChannel := tc.isBroadcastPortal(msg.Portal); isChannel && !isChannelPostReceipt(msg, portalID) {
+		go tc.maybePollComments(context.WithoutCancel(ctx), msg.Portal)
+		return nil
 	}
 	inputPeer, _, parseErr := tc.inputPeerForPortalID(ctx, msg.Portal.ID)
 	if parseErr != nil {

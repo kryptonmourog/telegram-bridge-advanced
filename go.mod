@@ -79,4 +79,4 @@ require (
 )
 
 // The fork of mautrix-go with the changes this bridge needs (https://github.com/kryptonmourog/mautrix-go-fork).
-replace maunium.net/go/mautrix => github.com/kryptonmourog/mautrix-go-fork v0.33.0-adv.1
+replace maunium.net/go/mautrix => github.com/kryptonmourog/mautrix-go-fork v0.33.0-adv.2

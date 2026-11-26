@@ -105,7 +105,16 @@ func commentRootID(msg *tg.Message) int {
 	return hdr.ReplyToMsgID
 }
 
+func (tg *TelegramConnector) UsePrivateReceipts(portal *bridgev2.Portal) bool {
+	_, ok := broadcastPortalID(portal)
+	return ok
+}
+
 func (tc *TelegramClient) isBroadcastPortal(portal *bridgev2.Portal) (int64, bool) {
+	return broadcastPortalID(portal)
+}
+
+func broadcastPortalID(portal *bridgev2.Portal) (int64, bool) {
 	peerType, channelID, topicID, err := ids.ParsePortalID(portal.ID)
 	if err != nil || peerType != ids.PeerTypeChannel || topicID != 0 {
 		return 0, false
@@ -453,7 +462,7 @@ func (tc *TelegramClient) readCommentThread(ctx context.Context, room id.RoomID,
 	if !ok || dp == nil {
 		return
 	}
-	err := dp.Matrix().SendReceipt(ctx, room, eventID, event.ReceiptTypeRead, map[string]any{"thread_id": threadRoot})
+	err := dp.Matrix().SendReceipt(ctx, room, eventID, event.ReceiptTypeReadPrivate, map[string]any{"thread_id": threadRoot})
 	if err != nil {
 		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to mark comment thread read")
 	}

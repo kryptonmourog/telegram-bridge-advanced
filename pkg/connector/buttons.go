@@ -547,7 +547,12 @@ func (tc *TelegramClient) markOwnMessageRead(ctx context.Context, portal *bridge
 	if err != nil || last == nil || last.MXID == "" {
 		return
 	}
-	if err = dp.MarkRead(ctx, portal.MXID, last.MXID, time.Now()); err != nil {
+	if privateIntent, ok := dp.(bridgev2.PrivateReadingMatrixAPI); ok && tc.main.UsePrivateReceipts(portal) {
+		err = privateIntent.MarkPrivateRead(ctx, portal.MXID, last.MXID, "")
+	} else {
+		err = dp.MarkRead(ctx, portal.MXID, last.MXID, time.Now())
+	}
+	if err != nil {
 		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to mark own message as read")
 	}
 }
