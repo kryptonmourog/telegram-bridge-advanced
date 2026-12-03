@@ -302,6 +302,7 @@ func TestAdsMode(t *testing.T) {
 
 func TestEffectiveMute(t *testing.T) {
 	tc := &TelegramClient{}
+	assert.Nil(t, tc.effectiveMute(tg.PeerNotifySettings{}, notifyBroadcasts), "an unknown default leaves the room as it is")
 	future := time.Now().Add(time.Hour).Truncate(time.Second)
 	tc.notifyDefaults.set(notifyBroadcasts, future)
 	tc.notifyDefaults.fetched = true

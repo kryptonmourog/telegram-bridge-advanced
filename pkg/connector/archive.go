@@ -358,6 +358,13 @@ func (tc *TelegramClient) queueRemoteEvent(evt bridgev2.RemoteEvent) bridgev2.Ev
 		if pausableEvents[evt.GetType()] && tc.isPausedPortal(context.Background(), key) {
 			return bridgev2.EventHandlingResultIgnored
 		}
+		// Groups over max_member_count get no room; without this every message tried to create it again.
+		if peerType, chatID, _, err := ids.ParsePortalID(key.ID); err == nil && peerType == ids.PeerTypeChannel &&
+			evt.GetType() != bridgev2.RemoteEventChatDelete && tc.isKnownTooLargeGroup(chatID) {
+			if portal, err := tc.main.Bridge.GetExistingPortalByKey(context.Background(), key); err == nil && (portal == nil || portal.MXID == "") {
+				return bridgev2.EventHandlingResultIgnored
+			}
+		}
 	}
 	return tc.main.Bridge.QueueRemoteEvent(tc.userLogin, evt)
 }

@@ -1656,6 +1656,10 @@ func (tc *TelegramClient) onNotifySettings(ctx context.Context, e tg.Entities, u
 	}
 
 	mutedUntil := tc.muteForPortalUpdate(ctx, portalKey, update.NotifySettings)
+	if mutedUntil == nil {
+		// The chat follows a default that isn't known yet.
+		return nil
+	}
 
 	res := tc.queueRemoteEvent(&simplevent.ChatInfoChange{
 		ChatInfoChange: &bridgev2.ChatInfoChange{

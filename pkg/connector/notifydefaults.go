@@ -52,8 +52,8 @@ type notifyDefaults struct {
 func (nd *notifyDefaults) get(kind notifyKind) (time.Time, bool) {
 	nd.lock.RLock()
 	defer nd.lock.RUnlock()
-	until, ok := nd.muted[kind]
-	return until, ok && nd.fetched
+	// ok means the defaults were fetched; a kind without a value isn't muted.
+	return nd.muted[kind], nd.fetched
 }
 
 func (nd *notifyDefaults) set(kind notifyKind, until time.Time) {
@@ -124,11 +124,16 @@ func notifyKindOfPortal(portal *bridgev2.Portal) notifyKind {
 }
 
 // effectiveMute returns when a chat is muted until: its own setting, or the default of its kind.
+// It's nil when the chat follows a default that couldn't be fetched, so the room is left as it is.
 func (tc *TelegramClient) effectiveMute(settings tg.PeerNotifySettings, kind notifyKind) *time.Time {
 	if until, ok := muteUntilFromSettings(settings); ok {
 		return &until
 	}
-	if until, ok := tc.notifyDefaults.get(kind); ok && until.After(time.Now()) {
+	until, ok := tc.notifyDefaults.get(kind)
+	if !ok {
+		return nil
+	}
+	if until.After(time.Now()) {
 		return &until
 	}
 	return &bridgev2.Unmuted

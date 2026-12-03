@@ -442,6 +442,20 @@ func (tc *TelegramClient) wrapFullChatInfo(portalID networkid.PortalID, fullChat
 		markFullSynced,
 	)
 
+	// Rooms created from an event (not from the dialog list) only get their mute from here.
+	if info.UserLocal == nil {
+		kind := notifyChats
+		if mfm.IsBroadcast {
+			kind = notifyBroadcasts
+		}
+		switch typedFullChat := fullChat.FullChat.(type) {
+		case *tg.ChatFull:
+			info.UserLocal = &bridgev2.UserLocalPortalInfo{MutedUntil: tc.effectiveMute(typedFullChat.NotifySettings, kind)}
+		case *tg.ChannelFull:
+			info.UserLocal = &bridgev2.UserLocalPortalInfo{MutedUntil: tc.effectiveMute(typedFullChat.NotifySettings, kind)}
+		}
+	}
+
 	switch typedFullChat := fullChat.FullChat.(type) {
 	case *tg.ChatFull:
 		participants, _ := typedFullChat.GetParticipants().(*tg.ChatParticipants)
@@ -677,6 +691,16 @@ func isMegagroup(chats []tg.ChatClass, channelID int64) bool {
 		}
 	}
 	return false
+}
+
+// isKnownTooLargeGroup tells from the cached member count (no API calls) that a group is over max_member_count.
+func (tc *TelegramClient) isKnownTooLargeGroup(channelID int64) bool {
+	cached, ok := tc.channelMemberCounts.Load(channelID)
+	if !ok {
+		return false
+	}
+	count := cached.(channelMemberCount)
+	return time.Since(count.fetchedAt) < time.Hour && !tc.main.Config.ShouldBridge(count.count)
 }
 
 // channelMemberCount is a cached group member count, see TelegramClient.channelMemberCounts.
