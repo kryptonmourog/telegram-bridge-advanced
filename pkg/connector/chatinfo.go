@@ -162,6 +162,10 @@ func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, rawChat tg.C
 		info.Name = &chat.Title
 		info.Members.TotalMemberCount = chat.ParticipantsCount
 		isMegagroup = chat.Megagroup
+		if isMegagroup && chat.ParticipantsCount > 0 {
+			// Cached here so that the chat sync fills it too, not only GetChatInfo.
+			tc.channelMemberCounts.Store(chat.ID, channelMemberCount{count: chat.ParticipantsCount, fetchedAt: time.Now()})
+		}
 		info.Avatar, avatarErr = tc.convertChatPhoto(chat.AsInputPeer(), chat.Photo)
 		info.Members.PowerLevels = tc.getPowerLevelOverridesFromBannedRights(chat, chat.DefaultBannedRights)
 		if chat.Creator {
