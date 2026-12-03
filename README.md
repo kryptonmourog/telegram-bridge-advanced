@@ -30,7 +30,7 @@ organised gets lost on the way. The fork also covers setups where Telegram isn't
 - Guide: [docs/INSTALL.md](docs/INSTALL.md) — manual setup, the matrix-docker-ansible-deploy role, the bridge on
   a separate server, the fork's settings.
 - With matrix-docker-ansible-deploy: [telegram-bridge-advanced-ansible](https://github.com/kryptonmourog/telegram-bridge-advanced-ansible).
-- Image: `ghcr.io/kryptonmourog/telegram-bridge-advanced:<version>`, e.g. `v0.2611.0-adv.2` (the [version
+- Image: `ghcr.io/kryptonmourog/telegram-bridge-advanced:<version>`, e.g. `v0.2611.0-adv.3` (the [version
   scheme](docs/INSTALL.md#versions), updating and going back to upstream are in the guide).
 
 ## The project
