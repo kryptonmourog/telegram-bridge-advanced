@@ -1,6 +1,7 @@
 package connector
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -195,4 +196,50 @@ func TestForumTopicRecoveryChecksParentSize(t *testing.T) {
 	require.ErrorContains(t, err, "too many participants (101)")
 	require.Nil(t, info)
 	require.Zero(t, channel.ParticipantsCount)
+}
+
+func TestForumTopicPagination(t *testing.T) {
+	for _, byCreateDate := range []bool{false, true} {
+		calls := 0
+		list := telegram.MiddlewareFunc(func(tg.Invoker) telegram.InvokeFunc {
+			return func(_ context.Context, input bin.Encoder, output bin.Decoder) error {
+				req := input.(*tg.MessagesGetForumTopicsRequest)
+				_, filtered := req.GetClosed()
+				require.False(t, filtered)
+				page := output.(*tg.MessagesForumTopics)
+				page.Count, page.OrderByCreateDate = 3, byCreateDate
+				calls++
+				switch calls {
+				case 1:
+					require.Zero(t, req.OffsetTopic)
+					page.Topics = []tg.ForumTopicClass{&tg.ForumTopic{ID: 8, Date: 100, TopMessage: 92}}
+					page.Messages = []tg.MessageClass{&tg.Message{ID: 92, Date: 120}}
+				case 2:
+					require.Equal(t, 8, req.OffsetTopic)
+					require.Equal(t, 92, req.OffsetID)
+					if byCreateDate {
+						require.Equal(t, 100, req.OffsetDate)
+					} else {
+						require.Equal(t, 120, req.OffsetDate)
+					}
+					page.Topics = []tg.ForumTopicClass{&tg.ForumTopic{ID: 8}, &tg.ForumTopic{ID: 4, Closed: true}}
+				case 3:
+					require.Equal(t, 4, req.OffsetTopic)
+					page.Topics = []tg.ForumTopicClass{&tg.ForumTopic{ID: 4, Closed: true}}
+				default:
+					t.Fatal("repeated topic page")
+				}
+				return nil
+			}
+		})
+		tc := &TelegramClient{client: telegram.NewClient(telegram.TestAppID, telegram.TestAppHash, telegram.Options{
+			Middlewares: []telegram.Middleware{list},
+		})}
+		topics, err := tc.listForumTopics(t.Context(), &tg.Channel{ID: 42, Forum: true})
+		require.NoError(t, err)
+		require.Equal(t, 3, calls)
+		require.Len(t, topics, 2)
+		require.Equal(t, 8, topics[0].ID)
+		require.True(t, topics[1].Closed)
+	}
 }

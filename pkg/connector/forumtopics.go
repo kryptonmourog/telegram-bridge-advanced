@@ -100,13 +100,14 @@ func (tc *TelegramClient) listForumTopics(ctx context.Context, channel *tg.Chann
 	req := &tg.MessagesGetForumTopicsRequest{Peer: peer, Limit: 100}
 	var out []*tg.ForumTopic
 	seen := map[int]struct{}{}
-	for page := 0; page < 100; page++ {
+	for {
 		resp, err := APICallWithUpdates(ctx, tc, func() (*tg.MessagesForumTopics, error) {
 			return tc.client.API().MessagesGetForumTopics(ctx, req)
 		})
 		if err != nil {
 			return nil, fmt.Errorf("failed to get forum topics: %w", err)
 		}
+		previousCount := len(out)
 		var last *tg.ForumTopic
 		for _, t := range resp.Topics {
 			topic, ok := t.(*tg.ForumTopic)
@@ -120,7 +121,7 @@ func (tc *TelegramClient) listForumTopics(ctx context.Context, channel *tg.Chann
 			seen[topic.ID] = struct{}{}
 			out = append(out, topic)
 		}
-		if len(resp.Topics) < req.Limit || last == nil || last.ID == req.OffsetTopic || len(out) >= resp.Count {
+		if last == nil || len(out) == previousCount || last.ID == req.OffsetTopic || (resp.Count > 0 && len(out) >= resp.Count) {
 			break
 		}
 		req.OffsetTopic = last.ID
