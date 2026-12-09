@@ -92,6 +92,7 @@ type TelegramClient struct {
 	userLogin         *bridgev2.UserLogin
 	metadata          *UserLoginMetadata
 	client            *telegram.Client
+	resolver          *proxyResolver
 	updatesManager    *updates.Manager
 	dispatcher        tg.UpdateDispatcher
 	clientCtx         context.Context
@@ -258,7 +259,7 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 		Storage:            client.ScopedStore,
 		AccessHasher:       client.ScopedStore,
 	})
-	resolver, err := GetProxyResolver(tc.Config.ProxyConfig)
+	client.resolver, err = tc.newProxyResolver("connect")
 	if err != nil {
 		return nil, err
 	}
@@ -266,7 +267,7 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 		CustomSessionStorage: &login.Metadata.(*UserLoginMetadata).Session,
 		Logger:               zaplog,
 		UpdateHandler:        client.updatesManager,
-		Resolver:             resolver,
+		Resolver:             client.resolver,
 		OnDead:               client.onDead,
 		OnSession:            client.onSession,
 		OnConnected:          client.onConnected,
@@ -654,6 +655,7 @@ func (tc *TelegramClient) Connect(ctx context.Context) {
 	tc.clientCancel = cancel
 	tc.clientDone.Clear()
 	tc.clientInitialized.Clear()
+	tc.resolver.reset()
 	go tc.runInBackground(ctx)
 }
 
@@ -797,14 +799,10 @@ func (tc *TelegramClient) LogoutRemote(ctx context.Context) {
 }
 
 func (tc *TelegramClient) logoutWithNewClient(ctx context.Context) error {
-	resolver, err := GetProxyResolver(tc.main.Config.ProxyConfig)
-	if err != nil {
-		return err
-	}
 	client := telegram.NewClient(tc.main.Config.APIID, tc.main.Config.APIHash, telegram.Options{
 		CustomSessionStorage: &tc.metadata.Session,
 		Logger:               zap.New(zerozap.NewWithLevels(*zerolog.Ctx(ctx), zapLevelMap)),
-		Resolver:             resolver,
+		Resolver:             tc.resolver,
 		Device:               tc.main.deviceConfig(),
 		NoUpdates:            true,
 	})

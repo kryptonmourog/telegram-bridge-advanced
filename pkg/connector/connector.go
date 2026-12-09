@@ -49,6 +49,7 @@ var _ bridgev2.NetworkConnector = (*TelegramConnector)(nil)
 var _ bridgev2.MaxFileSizeingNetwork = (*TelegramConnector)(nil)
 
 func (tc *TelegramConnector) Init(bridge *bridgev2.Bridge) {
+	initCapsOnce.Do(initCaps)
 	tc.Store = store.NewStore(bridge.DB.Database, dbutil.ZeroLogger(bridge.Log.With().Str("db_section", "telegram").Logger()))
 	tc.forkDB = bridge.DB.Database.Child("fork_version", forkdb.Table, dbutil.ZeroLogger(bridge.Log.With().Str("db_section", "fork").Logger()))
 	tc.Bridge = bridge
@@ -56,6 +57,9 @@ func (tc *TelegramConnector) Init(bridge *bridgev2.Bridge) {
 }
 
 func (tc *TelegramConnector) Start(ctx context.Context) error {
+	if err := tc.validateProxyConfig(); err != nil {
+		return err
+	}
 	if err := tc.applyMatrixRequestTimeout(); err != nil {
 		return err
 	}

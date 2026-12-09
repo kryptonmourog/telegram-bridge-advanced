@@ -273,10 +273,12 @@ func hasEditTimeLimit(chat *tg.Channel) bool {
 	return chat.DefaultBannedRights.PinMessages || ownPinRestricted
 }
 
-func (tc *TelegramClient) overrideChatInfoWithTopic(info *bridgev2.ChatInfo, topic *tg.ForumTopic) {
+func (tc *TelegramClient) overrideChatInfoWithTopic(info *bridgev2.ChatInfo, channelID int64, topic *tg.ForumTopic) {
 	info.Name = ptr.Ptr(topic.Title + " - " + *info.Name)
 	if topic.Closed {
 		info.Members.PowerLevels.EventsDefault = manageTopicsPowerLevel
+		anonymousAdminMXID := tc.main.Bridge.Matrix.FormatGhostMXID(ids.MakeChannelUserID(channelID))
+		info.Members.PowerLevels.SetExtraUser(anonymousAdminMXID, *manageTopicsPowerLevel)
 	}
 }
 
@@ -707,7 +709,7 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 			if err != nil {
 				return nil, err
 			}
-			tc.overrideChatInfoWithTopic(info, topic)
+			tc.overrideChatInfoWithTopic(info, channel.ID, topic)
 			info.UserLocal = &bridgev2.UserLocalPortalInfo{
 				MutedUntil: tc.topicMute(ctx, &tg.InputPeerChannel{ChannelID: id, AccessHash: accessHash}, topic.NotifySettings),
 			}
@@ -997,9 +999,7 @@ func (tc *TelegramClient) getPowerLevelOverridesFromBannedRights(entity tg.ChatC
 		plo.EventsDefault = otherPowerLevel
 		if isChannel {
 			anonymousAdminMXID := tc.main.Bridge.Matrix.FormatGhostMXID(ids.MakeChannelUserID(channel.ID))
-			plo.Custom = func(content *event.PowerLevelsEventContent) bool {
-				return content.EnsureUserLevel(anonymousAdminMXID, *anonymousPowerLevel)
-			}
+			plo.SetExtraUser(anonymousAdminMXID, *anonymousPowerLevel)
 		}
 	} else {
 		plo.EventsDefault = anyonePowerLevel
