@@ -59,6 +59,18 @@ func (gm *GhostMetadata) IsMin() bool {
 }
 
 type PortalMetadata struct {
+	// ChunkedBackfillPending is set while a forward backfill is sent in chunks, so that it can be
+	// resumed after a restart (see chunkedbackfill.go).
+	ChunkedBackfillPending bool `json:"chunked_backfill_pending,omitempty"`
+	// CommentsSynced is set once the comments of the latest posts of a channel were fetched.
+	CommentsSynced bool `json:"comments_synced,omitempty"`
+	// CommentGhostsRemoved is set once the ghosts of comment authors have left the channel room.
+	CommentGhostsRemoved bool `json:"fork_comment_ghosts_removed,omitempty"`
+	// CommentMediaFixed is set once links to media of mirrored comments point at the discussion group.
+	CommentMediaFixed bool `json:"fork_comment_media_fixed,omitempty"`
+	// Settings are the user's settings of this room (see roomsettings.go).
+	Settings *RoomSettings `json:"fork_settings,omitempty"`
+
 	IsSuperGroup      bool          `json:"is_supergroup,omitempty"`
 	IsForumGeneral    bool          `json:"is_forum_general,omitempty"`
 	IsCommunity       bool          `json:"is_community,omitempty"`
@@ -70,8 +82,10 @@ type PortalMetadata struct {
 
 	EditTimeLimit map[int64]bool `json:"edit_time_limit,omitempty"`
 
-	SponsoredMessagePollTS    jsontime.Unix       `json:"sponsored_message_poll_ts,omitzero"`
-	SponsoredMessageEventID   id.EventID          `json:"sponsored_message_event_id,omitempty"`
+	SponsoredMessagePollTS  jsontime.Unix `json:"sponsored_message_poll_ts,omitzero"`
+	SponsoredMessageEventID id.EventID    `json:"sponsored_message_event_id,omitempty"`
+	// SponsoredMessageRoomID is where the last ad was sent; empty means the channel room.
+	SponsoredMessageRoomID    id.RoomID           `json:"sponsored_message_room_id,omitempty"`
 	SponsoredMessageRandomID  []byte              `json:"sponsored_message_random_id,omitempty"`
 	LastMessageOnSponsorFetch networkid.MessageID `json:"last_message_on_sponsor_fetch,omitempty"`
 
@@ -119,6 +133,10 @@ type MessageMetadata struct {
 	ContentHash []byte                        `json:"content_hash,omitempty"`
 	ContentURI  id.ContentURIString           `json:"content_uri,omitempty"`
 	Poll        *PollMetadata                 `json:"poll,omitempty"`
+	// Buttons is the bot keyboard of the message, see buttons.go.
+	Buttons *MessageButtons `json:"buttons,omitempty"`
+	// ButtonReactions are the number reactions the bridge bot put under the message, by key.
+	ButtonReactions map[string]id.EventID `json:"button_reactions,omitempty"`
 }
 
 type PollMetadata struct {
@@ -126,11 +144,22 @@ type PollMetadata struct {
 }
 
 type UserLoginMetadata struct {
-	LoginPhone  string           `json:"phone,omitempty"`
-	LoginMethod string           `json:"login_method,omitempty"`
-	IsBot       bool             `json:"is_bot,omitempty"`
-	Session     UserLoginSession `json:"session"`
-	TakeoutID   int64            `json:"takeout_id,omitempty"`
+	LoginPhone  string `json:"phone,omitempty"`
+	LoginMethod string `json:"login_method,omitempty"`
+	IsBot       bool   `json:"is_bot,omitempty"`
+	// AdsDisabled is the old form of AdsMode "off".
+	AdsDisabled bool `json:"ads_disabled,omitempty"`
+	// LeftChats are rooms of chats not in Telegram's chat list anymore, see leftchats.go.
+	LeftChats []networkid.PortalID `json:"left_chats,omitempty"`
+	// CommentThreadsRead is set once the comment threads mirrored before threads were marked read
+	// automatically have been marked read.
+	CommentThreadsRead bool `json:"comment_threads_read,omitempty"`
+	// AdsMode is how sponsored messages are shown, see adsroom.go. Empty means "room".
+	AdsMode string `json:"ads_mode,omitempty"`
+	// AdsRoom is the room sponsored messages go to in "room" mode.
+	AdsRoom   id.RoomID        `json:"ads_room,omitempty"`
+	Session   UserLoginSession `json:"session"`
+	TakeoutID int64            `json:"takeout_id,omitempty"`
 
 	DialogSyncComplete   bool               `json:"takeout_portal_crawl_done,omitempty"`
 	DialogSyncCursor     networkid.PortalID `json:"takeout_portal_crawl_cursor,omitempty"`
@@ -139,6 +168,8 @@ type UserLoginMetadata struct {
 	DialogSyncOffsetDate int                `json:"dialog_sync_offset_date,omitempty"`
 
 	PinnedDialogs []networkid.PortalID `json:"pinned_dialogs,omitempty"`
+
+	FolderSpaces *FolderSpacesMetadata `json:"folder_spaces,omitempty"`
 
 	PushEncryptionKey []byte `json:"push_encryption_key,omitempty"`
 }

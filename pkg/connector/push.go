@@ -384,7 +384,7 @@ func (tc *TelegramClient) backfillPushedMessage(ctx context.Context, portalKey n
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	return tc.client.Run(ctx, func(ctx context.Context) error {
-		return resultToError(tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatResync{
+		return resultToError(tc.queueRemoteEvent(&simplevent.ChatResync{
 			EventMeta: simplevent.EventMeta{
 				Type: bridgev2.RemoteEventChatResync,
 				LogContext: func(c zerolog.Context) zerolog.Context {

@@ -1,3 +1,24 @@
+# v0.2611.0-adv.3
+
+* Fixed rooms created from a Telegram event (joining a channel, the first
+  message) getting no notification settings, so chats muted in Telegram by its
+  default settings notified in Matrix.
+* Fixed chats that follow a Telegram default notification setting being
+  unmuted when the defaults hadn't been fetched yet.
+* Fixed groups over `max_member_count` trying to create a room on every message
+  instead of being skipped while the member count is cached.
+
+# v0.2611.0-adv.2
+
+* Fixed channel read receipts marking newer posts as read when the Matrix event
+  had no matching Telegram post.
+* Changed bridge-generated read receipts in Matrix channel rooms to private
+  receipts so they don't echo back to Telegram.
+* Retry photos rejected by Telegram with `IMAGE_PROCESS_FAILED` as documents.
+* Add a MIME-based extension to voice messages with extensionless filenames
+  so Telegram Desktop on Windows recognizes them as audio.
+* Build container images on native amd64 and arm64 runners.
+
 # v26.11
 
 * Added support for bridging polls.

@@ -249,7 +249,6 @@ func (tc *TelegramClient) GetCapabilities(ctx context.Context, portal *bridgev2.
 		Poll:                event.CapLevelFullySupported,
 		PollMaxOptions:      12,
 		PollOptionMaxLength: 100,
-		PollResultsAPI:      true,
 
 		DisappearingTimer: &event.DisappearingTimerCapability{
 			Types:  []event.DisappearingType{event.DisappearingTypeAfterSend},

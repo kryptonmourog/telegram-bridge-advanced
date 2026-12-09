@@ -20,6 +20,7 @@ import (
 	"errors"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	"golang.org/x/net/html"
@@ -62,6 +63,272 @@ func fnSyncChats(ce *commands.Event) {
 		} else {
 			ce.Reply("Successfully synchronized chats for %s", format.SafeMarkdownCode(login.ID))
 		}
+	}
+}
+
+var cmdAds = &commands.FullHandler{
+	Func: fnAds,
+	Name: "ads",
+	Help: commands.HelpMeta{
+		Section:     commands.HelpSectionChats,
+		Description: "Show or change where Telegram's sponsored messages are shown: in a separate room or in the channels",
+		Args:        "[`room` | `on`]",
+	},
+	RequiresLogin: true,
+}
+
+func fnAds(ce *commands.Event) {
+	login := ce.User.GetDefaultLogin()
+	if login == nil {
+		ce.Reply("You're not logged in")
+		return
+	}
+	client := login.Client.(*TelegramClient)
+	var sub string
+	if len(ce.Args) > 0 {
+		sub = strings.ToLower(ce.Args[0])
+	}
+	describe := map[string]string{
+		AdsModeRoom: "`room`: Telegram's ads go to a separate muted, low priority room instead of the channels",
+		AdsModeOn:   "`on`: Telegram's ads are shown in the channel rooms",
+		AdsModeOff:  "`off`: ads aren't requested at all (Telegram's API terms ask apps to show them)",
+	}
+	switch sub {
+	case "":
+		ce.Reply("Sponsored messages: %s.\nModes: `ads room` (default), `ads on`.", ce.T(describe[client.adsMode()]))
+	// AdsModeOff stays supported in the code, but isn't offered: with the user's own api_id, not
+	// requesting ads at all is what Telegram's API terms forbid.
+	case AdsModeRoom, AdsModeOn:
+		client.metadata.AdsMode = sub
+		client.metadata.AdsDisabled = false
+		if err := login.Save(ce.Ctx); err != nil {
+			ce.Reply("Failed to save the setting: %v", err)
+			return
+		}
+		// Ads already shown where they no longer belong are removed.
+		removed, err := 0, error(nil)
+		switch sub {
+		case AdsModeRoom:
+			removed, err = client.removeSponsoredMessages(ce.Ctx, true)
+		case AdsModeOff:
+			removed, err = client.removeSponsoredMessages(ce.Ctx, false)
+		}
+		if err != nil {
+			ce.Reply("Saved, but removing shown ads failed after %d: %v", removed, err)
+			return
+		}
+		ce.Reply("Sponsored messages: %s. Removed %d shown ads.", ce.T(describe[sub]), removed)
+	default:
+		ce.Reply("Usage: `ads` (status), `ads room`, `ads on`")
+	}
+}
+
+var cmdLeftChats = &commands.FullHandler{
+	Func: fnLeftChats,
+	Name: "left-chats",
+	Help: commands.HelpMeta{
+		Section:     commands.HelpSectionChats,
+		Description: "List rooms of chats you're no longer in on Telegram, or remove them",
+		Args:        "[`remove` <_number_ | `all`>]",
+	},
+	RequiresLogin: true,
+}
+
+func fnLeftChats(ce *commands.Event) {
+	login := ce.User.GetDefaultLogin()
+	if login == nil {
+		ce.Reply("You're not logged in")
+		return
+	}
+	client := login.Client.(*TelegramClient)
+	if len(ce.Args) == 0 {
+		if len(client.metadata.LeftChats) == 0 {
+			ce.Reply("No rooms of chats you've left were found. The list is updated by a full chat sync (`sync-chats`).")
+			return
+		}
+		ce.Reply("Rooms of chats you're no longer in on Telegram:\n\n%s\n\nUse `left-chats remove <number>` or `left-chats remove all`.", client.describeLeftChats(ce.Ctx))
+		return
+	}
+	if strings.ToLower(ce.Args[0]) != "remove" || len(ce.Args) < 2 {
+		ce.Reply("Usage: `left-chats` (list), `left-chats remove <number>`, `left-chats remove all`")
+		return
+	}
+	var targets []networkid.PortalID
+	if strings.ToLower(ce.Args[1]) == "all" {
+		targets = slices.Clone(client.metadata.LeftChats)
+	} else {
+		n, err := strconv.Atoi(ce.Args[1])
+		if err != nil || n < 1 || n > len(client.metadata.LeftChats) {
+			ce.Reply("There's no chat number %s in the list, see `left-chats`.", ce.Args[1])
+			return
+		}
+		targets = []networkid.PortalID{client.metadata.LeftChats[n-1]}
+	}
+	removed := 0
+	for _, portalID := range targets {
+		if err := client.removeLeftChat(ce.Ctx, portalID); err != nil {
+			ce.Reply("Failed to remove %s: %v", portalID, err)
+			continue
+		}
+		client.metadata.LeftChats = slices.DeleteFunc(client.metadata.LeftChats, func(id networkid.PortalID) bool { return id == portalID })
+		removed++
+	}
+	if err := login.Save(ce.Ctx); err != nil {
+		ce.Reply("Failed to save the list: %v", err)
+	}
+	ce.Reply("Removed %d rooms.", removed)
+}
+
+var cmdArchive = &commands.FullHandler{
+	Func: fnArchive,
+	Name: "archive",
+	Help: commands.HelpMeta{
+		Section:     commands.HelpSectionChats,
+		Description: "Show whether archived Telegram chats are bridged, or turn bridging them on or off",
+		Args:        "[`on` | `off`]",
+	},
+	RequiresLogin: true,
+}
+
+func fnArchive(ce *commands.Event) {
+	login := ce.User.GetDefaultLogin()
+	if login == nil {
+		ce.Reply("You're not logged in")
+		return
+	}
+	client := login.Client.(*TelegramClient)
+	fs := client.folderSpaces
+	if !fs.enabled() {
+		ce.Reply("The archive setting needs folder spaces, which are disabled. Archived chats are bridged like any other chat.")
+		return
+	}
+	var sub string
+	if len(ce.Args) > 0 {
+		sub = strings.ToLower(ce.Args[0])
+	}
+	switch sub {
+	case "":
+		state := "off: archived chats aren't bridged and their rooms are hidden"
+		if fs.archiveEnabled() {
+			state = "on: archived chats are bridged into the archive space"
+		}
+		count := 0
+		if meta := client.metadata.FolderSpaces; meta != nil {
+			count = len(meta.Archived)
+		}
+		ce.Reply("Archive is %s.\nArchived chats: %d. Use `archive on` or `archive off` to change it.", ce.T(state), count)
+	case "on":
+		ce.Reply("Bridging archived chats, this may take a while...")
+		created, err := fs.SetArchive(ce.Ctx, true)
+		if err != nil {
+			ce.Reply("Failed to turn the archive on: %v", err)
+			return
+		}
+		ce.Reply("Archive is on. Rooms of archived chats are back in the archive space and catching up; %d new rooms are being created.", created)
+	case "off":
+		if _, err := fs.SetArchive(ce.Ctx, false); err != nil {
+			ce.Reply("Failed to turn the archive off: %v", err)
+			return
+		}
+		ce.Reply("Archive is off. You left the rooms of archived chats; they're kept, so `archive on` only catches up on new messages.")
+	default:
+		ce.Reply("Usage: `archive` (status), `archive on`, `archive off`")
+	}
+}
+
+var cmdLang = &commands.FullHandler{
+	Func: fnLang,
+	Name: "lang",
+	Help: commands.HelpMeta{
+		Section:     commands.HelpSectionGeneral,
+		Description: "Show or change the language of the bridge's replies and space names",
+		Args:        "[_code_]",
+	},
+	RequiresLogin: true,
+}
+
+func fnLang(ce *commands.Event) {
+	login := ce.User.GetDefaultLogin()
+	if login == nil {
+		ce.Reply("You're not logged in")
+		return
+	}
+	client := login.Client.(*TelegramClient)
+	supported := strings.Join(supportedFolderSpaceLanguages(), ", ")
+	if len(ce.Args) == 0 {
+		ce.Reply("Language: `%s` (supported: %s). Change it with `lang <code>`.", client.folderSpaces.language(), supported)
+		return
+	}
+	lang := strings.ToLower(ce.Args[0])
+	if !isSupportedFolderSpaceLanguage(lang) {
+		ce.Reply("Unsupported language `%s`, supported: %s", lang, supported)
+		return
+	}
+	if err := client.folderSpaces.SetLanguage(ce.Ctx, lang); err != nil {
+		ce.Reply("Failed to save language: %v", err)
+		return
+	}
+	ce.Reply("Language set to `%s`.", lang)
+}
+
+var cmdFolders = &commands.FullHandler{
+	Func: fnFolders,
+	Name: "folders",
+	Help: commands.HelpMeta{
+		Section:     commands.HelpSectionChats,
+		Description: "Show Telegram folder spaces, change their language or re-sync them",
+		Args:        "[`lang` _code_ | `resync`]",
+	},
+	RequiresLogin: true,
+}
+
+func fnFolders(ce *commands.Event) {
+	login := ce.User.GetDefaultLogin()
+	if login == nil {
+		ce.Reply("You're not logged in")
+		return
+	}
+	client := login.Client.(*TelegramClient)
+	if !client.folderSpaces.enabled() {
+		ce.Reply("Folder spaces are disabled. They need `network.folder_spaces.enabled: true` and `bridge.personal_filtering_spaces: false` in the bridge config.")
+		return
+	}
+	var sub string
+	if len(ce.Args) > 0 {
+		sub = strings.ToLower(ce.Args[0])
+	}
+	switch sub {
+	case "":
+		status, err := client.folderSpaces.Status(ce.Ctx)
+		if err != nil {
+			ce.Reply("Failed to get folders: %v", err)
+			return
+		}
+		ce.Reply("%s", status)
+	case "lang":
+		if len(ce.Args) < 2 {
+			ce.Reply("Usage: `folders lang <code>`, supported: %s", strings.Join(supportedFolderSpaceLanguages(), ", "))
+			return
+		}
+		lang := strings.ToLower(ce.Args[1])
+		if !isSupportedFolderSpaceLanguage(lang) {
+			ce.Reply("Unsupported language `%s`, supported: %s", lang, strings.Join(supportedFolderSpaceLanguages(), ", "))
+			return
+		}
+		if err := client.folderSpaces.SetLanguage(ce.Ctx, lang); err != nil {
+			ce.Reply("Failed to save language: %v", err)
+			return
+		}
+		ce.Reply("Language set to `%s`, space names will be updated in a few seconds", lang)
+	case "resync":
+		client.folderSpaces.needsRefetch.Store(true)
+		if err := client.folderSpaces.reconcile(ce.Ctx); err != nil {
+			ce.Reply("Failed to sync folder spaces: %v", err)
+			return
+		}
+		ce.Reply("Folder spaces synchronized")
+	default:
+		ce.Reply("Usage: `folders` (status), `folders lang <code>`, `folders resync`")
 	}
 }
 

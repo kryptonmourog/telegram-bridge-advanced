@@ -55,6 +55,9 @@ func (tc *TelegramClient) syncChats(ctx context.Context, takeoutID int64, onLogi
 	}
 	log := logWith.Logger()
 
+	// Chats without their own notification setting follow the default of their kind.
+	tc.fetchNotifyDefaults(ctx)
+
 	if !tc.syncChatsLock.TryLock() {
 		log.Warn().Msg("Waiting for chat sync lock")
 		tc.syncChatsLock.Lock()
@@ -75,11 +78,25 @@ func (tc *TelegramClient) syncChats(ctx context.Context, takeoutID int64, onLogi
 
 	isFullSync := true
 	updateLimit := subtractLimit(tc.main.Config.Sync.UpdateLimit, tc.metadata.DialogSyncCount)
+	// Only a sync that goes through the whole list in this run sees every chat the user is in.
+	findLeft := tc.metadata.DialogSyncCursor == "" && updateLimit < 0 && takeoutID == 0
+	if findLeft {
+		tc.seenDialogs.start()
+	} else {
+		tc.seenDialogs.finish()
+	}
 	if onLogin && tc.main.Config.Takeout.DialogSync {
 		updateLimit = tc.main.Config.Sync.LoginLimit
 		isFullSync = false
 	}
 	createLimit := subtractLimit(tc.main.Config.Sync.CreateLimit, tc.metadata.DialogSyncCount)
+
+	// With folder spaces, dialogs from all pages are collected first and rooms are created in folder
+	// priority order. The pagination cursor is still saved per page, so if the bridge stops mid-sync,
+	// collected but unhandled dialogs aren't revisited; their rooms are created on the next message.
+	prioritize := takeoutID == 0 && tc.main.Config.FolderSpaces.PrioritizePersonalFolders && tc.folderSpaces.enabled()
+	totalCreateLimit := createLimit
+	var collected []prioritizedDialog
 
 	var req tg.MessagesGetDialogsRequest
 	isFirst := true
@@ -132,8 +149,11 @@ func (tc *TelegramClient) syncChats(ctx context.Context, takeoutID int64, onLogi
 		if updateLimit > 0 && len(dialogList) > updateLimit {
 			dialogList = dialogList[:updateLimit]
 		}
-		err = tc.handleDialogs(ctx, dialogList, dialogs, createLimit)
-		if err != nil {
+		if prioritize {
+			for _, d := range dialogList {
+				collected = append(collected, prioritizedDialog{dialog: d, page: dialogs})
+			}
+		} else if err = tc.handleDialogs(ctx, dialogList, dialogs, createLimit); err != nil {
 			return fmt.Errorf("failed to handle dialogs: %w", err)
 		}
 		updateLimit = subtractLimit(updateLimit, len(dialogList))
@@ -158,6 +178,11 @@ func (tc *TelegramClient) syncChats(ctx context.Context, takeoutID int64, onLogi
 		req.OffsetID = tc.metadata.DialogSyncOffsetID
 		req.OffsetDate = tc.metadata.DialogSyncOffsetDate
 	}
+	if prioritize && len(collected) > 0 {
+		if err := tc.handlePrioritizedDialogs(ctx, collected, totalCreateLimit); err != nil {
+			return fmt.Errorf("failed to handle dialogs: %w", err)
+		}
+	}
 	// TODO fetch and sync block list too
 	if isFullSync {
 		tc.metadata.DialogSyncComplete = true
@@ -169,7 +194,11 @@ func (tc *TelegramClient) syncChats(ctx context.Context, takeoutID int64, onLogi
 			return fmt.Errorf("failed to save user login after successful sync: %w", err)
 		}
 	}
+	if seen := tc.seenDialogs.finish(); findLeft && isFullSync && seen != nil && len(seen) > 0 {
+		tc.findLeftChats(ctx, seen)
+	}
 	log.Info().Msg("Finished dialog sync")
+	tc.folderSpaces.schedule(folderSpacesAfterChangeDelay)
 	return nil
 }
 
@@ -304,34 +333,89 @@ func (tc *TelegramClient) resetPinnedDialogs(ctx context.Context, dialogs []tg.D
 	return tc.userLogin.Save(ctx)
 }
 
+// dialogPage holds the entities returned with one page of dialogs, indexed by ID.
+type dialogPage struct {
+	users    map[int64]tg.UserClass
+	chats    map[int64]tg.ChatClass
+	messages map[networkid.MessageID]tg.MessageClass
+}
+
+func newDialogPage(meta tg.ModifiedMessagesDialogs) *dialogPage {
+	page := &dialogPage{
+		users:    map[int64]tg.UserClass{},
+		chats:    map[int64]tg.ChatClass{},
+		messages: map[networkid.MessageID]tg.MessageClass{},
+	}
+	for _, user := range meta.GetUsers() {
+		page.users[user.GetID()] = user
+	}
+	for _, chat := range meta.GetChats() {
+		page.chats[chat.GetID()] = chat
+	}
+	for _, message := range meta.GetMessages() {
+		page.messages[ids.GetMessageIDFromMessage(message)] = message
+	}
+	return page
+}
+
+func (tc *TelegramClient) handleDialog(ctx context.Context, d tg.DialogClass, page *dialogPage, allowCreate bool) error {
+	switch d.(type) {
+	case *tg.Dialog, *tg.DialogCommunity:
+		tc.seenDialogs.add(tc.dialogToPortalKey(d))
+	}
+	switch dialog := d.(type) {
+	case *tg.Dialog:
+		tc.folderSpaces.noteDialogFolder(dialog)
+		if tc.folderSpaces.skipArchivedPeer(dialog.Peer) {
+			return nil
+		}
+		return tc.syncNormalDialog(ctx, dialog, allowCreate, page.users, page.chats, page.messages)
+	case *tg.DialogCommunity:
+		return tc.syncCommunityDialog(ctx, dialog, page.chats)
+	//case *tg.DialogFolder:
+	default:
+		return nil
+	}
+}
+
 func (tc *TelegramClient) handleDialogs(
 	ctx context.Context, dialogList []tg.DialogClass, meta tg.ModifiedMessagesDialogs, createLimit int,
 ) error {
-	users := map[int64]tg.UserClass{}
-	for _, user := range meta.GetUsers() {
-		users[user.GetID()] = user
-	}
-	chats := map[int64]tg.ChatClass{}
-	for _, chat := range meta.GetChats() {
-		chats[chat.GetID()] = chat
-	}
-	messages := map[networkid.MessageID]tg.MessageClass{}
-	for _, message := range meta.GetMessages() {
-		messages[ids.GetMessageIDFromMessage(message)] = message
-	}
-
+	page := newDialogPage(meta)
 	for i, d := range dialogList {
-		var err error
-		switch dialog := d.(type) {
-		case *tg.Dialog:
-			err = tc.syncNormalDialog(ctx, dialog, createLimit < 0 || i < createLimit, users, chats, messages)
-		case *tg.DialogCommunity:
-			err = tc.syncCommunityDialog(ctx, dialog, chats)
-		//case *tg.DialogFolder:
-		default:
-			continue
+		if err := tc.handleDialog(ctx, d, page, createLimit < 0 || i < createLimit); err != nil {
+			return err
 		}
-		if err != nil {
+	}
+	return nil
+}
+
+// handlePrioritizedDialogs syncs dialogs collected from all pages in folder priority order
+// (personal folders, other folders, the rest). createLimit applies to that order.
+func (tc *TelegramClient) handlePrioritizedDialogs(ctx context.Context, dialogs []prioritizedDialog, createLimit int) error {
+	pages := map[tg.ModifiedMessagesDialogs]*dialogPage{}
+	pageOf := func(meta tg.ModifiedMessagesDialogs) *dialogPage {
+		page, ok := pages[meta]
+		if !ok {
+			page = newDialogPage(meta)
+			pages[meta] = page
+		}
+		return page
+	}
+	for i := range dialogs {
+		if dialog, ok := dialogs[i].dialog.(*tg.Dialog); ok {
+			page := pageOf(dialogs[i].page)
+			dialogs[i].chat = folderChatFromEntities(dialog.Peer, tc.telegramUserID, page.users, page.chats)
+		}
+	}
+	entries, err := tc.folderSpaces.Entries(ctx)
+	if err != nil {
+		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to get Telegram folders, syncing dialogs in default order")
+	} else {
+		dialogs = sortDialogsByFolderPriority(entries, dialogs)
+	}
+	for i, d := range dialogs {
+		if err = tc.handleDialog(ctx, d.dialog, pageOf(d.page), createLimit < 0 || i < createLimit); err != nil {
 			return err
 		}
 	}
@@ -388,7 +472,6 @@ func (tc *TelegramClient) syncNormalDialog(
 	}
 
 	var chatInfo *bridgev2.ChatInfo
-	var forum *tg.Channel
 	switch peer := dialog.Peer.(type) {
 	case *tg.PeerUser:
 		switch user := users[peer.UserID].(type) {
@@ -443,7 +526,6 @@ func (tc *TelegramClient) syncNormalDialog(
 				log.Err(err).Msg("Failed to get channel members")
 			}
 			if channel.Forum {
-				forum = channel
 			}
 		case *tg.ChannelForbidden:
 			log.Debug().
@@ -481,14 +563,9 @@ func (tc *TelegramClient) syncNormalDialog(
 		}
 	}
 
-	var broadcast bool
-	if peer, ok := dialog.Peer.(*tg.PeerChannel); ok {
-		channel, ok := chats[peer.ChannelID].(*tg.Channel)
-		broadcast = ok && channel.Broadcast
-	}
-	tc.fillUserLocalMeta(ctx, chatInfo, dialog, notifyScopeForPeer(dialog.Peer, broadcast))
+	tc.fillUserLocalMeta(chatInfo, dialog, notifyKindOfPeer(dialog.Peer, chats))
 
-	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatResync{
+	res := tc.queueRemoteEvent(&simplevent.ChatResync{
 		ChatInfo: chatInfo,
 		EventMeta: simplevent.EventMeta{
 			Type: bridgev2.RemoteEventChatResync,
@@ -534,7 +611,7 @@ func (tc *TelegramClient) syncNormalDialog(
 	}
 
 	// Generate a read receipt from the last known read message id
-	res = tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Receipt{
+	res = tc.queueRemoteEvent(&simplevent.Receipt{
 		EventMeta: simplevent.EventMeta{
 			Type:      bridgev2.RemoteEventReadReceipt,
 			PortalKey: portalKey,
@@ -547,7 +624,7 @@ func (tc *TelegramClient) syncNormalDialog(
 		return err
 	}
 	if user, ok := dialog.Peer.(*tg.PeerUser); ok && user.UserID != tc.telegramUserID && dialog.ReadOutboxMaxID > 0 {
-		res = tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Receipt{
+		res = tc.queueRemoteEvent(&simplevent.Receipt{
 			EventMeta: simplevent.EventMeta{
 				Type:      bridgev2.RemoteEventReadReceipt,
 				PortalKey: portalKey,
@@ -560,15 +637,16 @@ func (tc *TelegramClient) syncNormalDialog(
 			return err
 		}
 	}
-	if forum != nil && !tc.metadata.IsBot {
-		if err = tc.syncForumTopics(ctx, forum.AsInputPeer(), 0); err != nil {
-			log.Err(err).Msg("Failed to sync forum topics")
+	if peer, ok := dialog.Peer.(*tg.PeerChannel); ok {
+		if channel, ok := chats[peer.ChannelID].(*tg.Channel); ok && channel.Forum {
+			// Topics are created in the background, each may backfill a lot.
+			go tc.syncForumTopics(context.WithoutCancel(ctx), channel, allowCreate)
 		}
 	}
 	return nil
 }
 
-func (tc *TelegramClient) syncForumTopics(ctx context.Context, peer *tg.InputPeerChannel, minTopMessage int, floodWaitOpts ...tgerr.FloodWaitOption) error {
+func (tc *TelegramClient) recoverForumTopics(ctx context.Context, peer *tg.InputPeerChannel, minTopMessage int, floodWaitOpts ...tgerr.FloodWaitOption) error {
 	updateLimit := tc.main.Config.Sync.TopicUpdateLimit
 	createLimit := tc.main.Config.Sync.TopicCreateLimit
 	req := tg.MessagesGetForumTopicsRequest{Peer: peer}
@@ -621,7 +699,7 @@ func (tc *TelegramClient) syncForumTopics(ctx context.Context, peer *tg.InputPee
 				return fmt.Errorf("failed to store topic %d: %w", topic.ID, err)
 			}
 			portalKey := tc.makePortalKeyFromID(ids.PeerTypeChannel, channel.ID, topic.ID)
-			res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatResync{
+			res := tc.queueRemoteEvent(&simplevent.ChatResync{
 				EventMeta: simplevent.EventMeta{
 					Type: bridgev2.RemoteEventChatResync,
 					LogContext: func(c zerolog.Context) zerolog.Context {
@@ -678,7 +756,7 @@ func (tc *TelegramClient) syncForumTopicsInBackground(ctx context.Context, chann
 		if channel, err := tc.getSingleChannel(ctx, channelID); err != nil {
 			log.Err(err).Msg("Failed to get channel to sync forum topics")
 		} else if channel.Forum && !channel.Left {
-			if err = tc.syncForumTopics(ctx, channel.AsInputPeer(), 0); err != nil {
+			if err = tc.recoverForumTopics(ctx, channel.AsInputPeer(), 0); err != nil {
 				log.Err(err).Msg("Failed to sync forum topics")
 			}
 		}
@@ -715,9 +793,9 @@ func (tc *TelegramClient) syncCommunityDialog(ctx context.Context, dialog *tg.Di
 		return nil
 	}
 
-	tc.fillUserLocalMeta(ctx, chatInfo, dialog, &tg.InputNotifyChats{})
+	tc.fillUserLocalMeta(chatInfo, dialog, notifyChats)
 
-	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatResync{
+	res := tc.queueRemoteEvent(&simplevent.ChatResync{
 		ChatInfo: chatInfo,
 		EventMeta: simplevent.EventMeta{
 			Type: bridgev2.RemoteEventChatResync,

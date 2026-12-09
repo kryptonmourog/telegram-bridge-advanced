@@ -110,30 +110,28 @@ func (tc *TelegramClient) mediaToMatrix(
 		}
 		// Already handled in the message handling
 		return nil, nil, nil
-	case tg.MessageMediaUnsupportedTypeID:
-		return &bridgev2.ConvertedMessagePart{
-			Type: event.EventMessage,
-			Content: &event.MessageEventContent{
-				MsgType: event.MsgNotice,
-				Body:    "This message is not supported on your version of Mautrix-Telegram. Please check https://github.com/mautrix/telegram or ask your bridge administrator about possible updates.",
-			},
-			Extra: map[string]any{
-				"fi.mau.telegram.unsupported": true,
-			},
-		}, nil, nil
+	case tg.MessageMediaUnsupportedTypeID, tg.MessageMediaWidgetTypeID:
+		return unsupportedMessagePart(msg, tc.folderSpaces.language()), nil, nil
 	case tg.MessageMediaPhotoTypeID, tg.MessageMediaDocumentTypeID:
+		if media.TypeID() == tg.MessageMediaPhotoTypeID && skipMediaByRoomSettings(portal, 0) {
+			return roomSkippedPhotoPart(msg, tc.folderSpaces.language()), nil, mediaHashID(ctx, media)
+		}
 		converted, disappearingSetting := tc.convertMediaRequiringUpload(ctx, portal, intent, msg, media, true)
 		return converted, disappearingSetting, mediaHashID(ctx, media)
 	case tg.MessageMediaContactTypeID:
 		return tc.convertContact(media), nil, nil
 	case tg.MessageMediaGeoTypeID, tg.MessageMediaGeoLiveTypeID, tg.MessageMediaVenueTypeID:
-		return convertLocation(media), nil, nil
+		return convertLocation(media, tc.tl), nil, nil
 	case tg.MessageMediaPollTypeID:
-		return tc.convertPoll(ctx, media), nil, nil
+		poll := media.(*tg.MessageMediaPoll)
+		if !tc.main.Config.ExtEvPolls || tc.metadata.IsBot {
+			return tc.convertPoll(ctx, media), nil, nil
+		}
+		return tc.convertPollToMatrix(ctx, portal, msg, poll), nil, pollHashID(poll)
 	case tg.MessageMediaDiceTypeID:
-		return convertDice(media), nil, nil
+		return convertDice(media, tc.tl), nil, nil
 	case tg.MessageMediaGameTypeID:
-		return convertGame(media), nil, nil
+		return convertGame(media, tc.tl), nil, nil
 	case tg.MessageMediaEmptyTypeID:
 		return nil, nil, nil
 	default:
@@ -159,7 +157,7 @@ func (tc *TelegramClient) mediaToMatrix(
 			Type: event.EventMessage,
 			Content: &event.MessageEventContent{
 				MsgType: event.MsgNotice,
-				Body:    fmt.Sprintf("%s are not yet supported. Open Telegram to view.", name),
+				Body:    fmt.Sprintf(tc.tl("%s are not yet supported. Open Telegram to view."), name),
 			},
 			Extra: map[string]any{
 				"fi.mau.telegram.unsupported": true,
@@ -190,14 +188,16 @@ func (tc *TelegramClient) convertToMatrix(
 	var perMessageProfile *event.BeeperPerMessageProfile
 	if peerType, _, _, err := ids.ParsePortalID(portal.ID); err != nil {
 		return nil, fmt.Errorf("failed to parse portal ID: %w", err)
-	} else if (peerType == ids.PeerTypeChannel && !portal.Metadata.(*PortalMetadata).IsSuperGroup) || hasGuestchatViaFrom(msg) {
+	} else if ((peerType == ids.PeerTypeChannel && !portal.Metadata.(*PortalMetadata).IsSuperGroup) || hasGuestchatViaFrom(msg)) && !portalSettings(portal).NoSignatures {
 		var sender *networkid.UserID
 		if msg.Out {
 			sender = &tc.userID
 		} else if fromID, ok := msg.GetFromID(); ok {
 			sender = ptr.Ptr(tc.getPeerSender(fromID).Sender)
 		}
-		if sender != nil {
+		// The user's own channel posts don't get a signature: it adds nothing for them, and the
+		// "Name: " fallback makes clients highlight the user's own display name in every post.
+		if sender != nil && *sender != tc.userID {
 			ghost, err := portal.Bridge.GetGhostByID(ctx, *sender)
 			if err != nil {
 				return nil, fmt.Errorf("failed to get ghost for per message profile: %w", err)
@@ -212,8 +212,10 @@ func (tc *TelegramClient) convertToMatrix(
 
 	cm = &bridgev2.ConvertedMessage{}
 	hasher := sha256.New()
+	var richMediaParts []*bridgev2.ConvertedMessagePart
 	if rm, ok := msg.GetRichMessage(); ok {
-		content := tc.parseRichText(ctx, &rm)
+		var content *event.MessageEventContent
+		content, richMediaParts = tc.parseRichText(ctx, portal, intent, msg, &rm)
 		// TODO might be better to hash the raw data instead of the converted one
 		hasher.Write([]byte(content.FormattedBody))
 		cm.Parts = []*bridgev2.ConvertedMessagePart{{
@@ -244,6 +246,10 @@ func (tc *TelegramClient) convertToMatrix(
 
 	var contentURI id.ContentURIString
 	mediaPart, disappearingSetting, mediaHashID := tc.mediaToMatrix(ctx, portal, intent, msg)
+	if ctx.Err() != nil {
+		// Stopping interrupted the media transfer; don't bridge a failure notice for it.
+		return nil, fmt.Errorf("conversion interrupted: %w", ctx.Err())
+	}
 	if mediaPart != nil {
 		hasher.Write(mediaHashID)
 		cm.Parts = append(cm.Parts, mediaPart)
@@ -263,12 +269,15 @@ func (tc *TelegramClient) convertToMatrix(
 			cm.Disappear = *disappearingSetting
 		}
 	}
+	// Videos and audio of rich messages can't be shown inline, so they follow the message. Added after
+	// the caption merge above, which only expects the text and the message's own media.
+	cm.Parts = append(cm.Parts, richMediaParts...)
 	if len(cm.Parts) == 0 {
 		cm.Parts = append(cm.Parts, &bridgev2.ConvertedMessagePart{
 			Type: event.EventMessage,
 			Content: &event.MessageEventContent{
 				MsgType: event.MsgNotice,
-				Body:    "Empty message",
+				Body:    tc.tl("Empty message"),
 			},
 			Extra: map[string]any{
 				"fi.mau.telegram.unexpected_empty_message": true,
@@ -279,10 +288,17 @@ func (tc *TelegramClient) convertToMatrix(
 		cm.Parts[0].Content.BeeperPerMessageProfile = perMessageProfile
 		cm.Parts[0].Content.AddPerMessageProfileFallback()
 	}
+	var buttons *MessageButtons
+	var buttonsHash []byte
+	if !portalSettings(portal).NoButtons {
+		buttons, buttonsHash = tc.addButtons(ctx, msg, cm.Parts[0])
+	}
+	hasher.Write(buttonsHash)
 	cm.Parts[0].DBMetadata = &MessageMetadata{
 		ContentHash: hasher.Sum(nil),
 		ContentURI:  contentURI,
 		ViewLimited: cm.Parts[0].Content.BeeperViewLimited,
+		Buttons:     buttons,
 	}
 	for _, part := range cm.Parts {
 		if part.Type != event.EventUnstablePollStart {
@@ -584,6 +600,11 @@ func (tc *TelegramClient) finalizeConvertedMessage(
 			part.ID = networkid.PartID(strconv.Itoa(i + 1))
 		}
 	}
+	if message, ok := msg.(*tg.Message); ok {
+		if poll, ok := message.Media.(*tg.MessageMediaPoll); ok {
+			cm.Parts = append(cm.Parts, tc.pollResultsPart(portal, message, poll))
+		}
+	}
 
 	if ttl, ok := msg.GetTTLPeriod(); ok && disappearingSetting == nil {
 		cm.Disappear = database.DisappearingSetting{
@@ -592,6 +613,194 @@ func (tc *TelegramClient) finalizeConvertedMessage(
 		}
 	}
 	return nil
+}
+
+// mediaRetryDelays are the waits between attempts to transfer media, so that a short outage of the
+// homeserver or Telegram doesn't turn the media into a failure notice for good.
+var mediaRetryDelays = []time.Duration{15 * time.Second, time.Minute, 5 * time.Minute}
+
+// isRetryableMediaError reports whether transferring media may succeed if tried again later.
+func isRetryableMediaError(err error) bool {
+	switch {
+	case errors.Is(err, bridgev2.ErrMediaTooLarge),
+		errors.Is(err, context.Canceled),
+		tgerr.Is(err, tg.ErrFileReferenceExpired):
+		return false
+	}
+	return true
+}
+
+var mediaFailureStrings = map[string]map[string]string{
+	"en": {
+		"too_large": "📎 File “%s” (%s) wasn't bridged: it's larger than this Matrix server accepts (%s). " +
+			"For the server admin: the limit is max_upload_size in Synapse.",
+		"failed":     "⚠️ Media wasn't bridged from Telegram: %s.",
+		"skipped":    "📎 File “%s” (%s) isn't bridged by the bridge admin's choice.",
+		"by_admin":   "by the bridge admin's choice",
+		"by_room":    "because of this room's settings",
+		"photo_room": "🖼 Photos aren't bridged because of this room's settings.",
+		"unsupported": "🧩 This is a new kind of Telegram message that the bridge can't show yet " +
+			"(for example, an interactive bot widget). Open it in the Telegram app.",
+		"no_space": "📎 File “%s” (%s) wasn't bridged: the bridge server is out of disk space for it. " +
+			"For the bridge admin: the bridge keeps large files in a temporary file while uploading them, it needs more free disk space.",
+		"open":     "Open it in Telegram",
+		"file":     "file",
+		"no_limit": "unknown limit",
+	},
+	"ru": {
+		"too_large": "📎 Файл «%s» (%s) не перенесён: он больше, чем принимает этот сервер Matrix (%s). " +
+			"Администратору: лимит задаётся параметром max_upload_size в Synapse.",
+		"failed":     "⚠️ Медиа не перенесено из Telegram: %s.",
+		"skipped":    "📎 Файл «%s» (%s) не переносится по решению администратора моста.",
+		"by_admin":   "по решению администратора моста",
+		"by_room":    "по настройкам этой комнаты",
+		"photo_room": "🖼 Фото не переносится по настройкам этой комнаты.",
+		"unsupported": "🧩 Это сообщение нового типа, которое мост пока не умеет показывать " +
+			"(например, интерактивный виджет бота). Откройте его в приложении Telegram.",
+		"no_space": "📎 Файл «%s» (%s) не перенесён: на сервере моста не хватает места на диске. " +
+			"Администратору моста: большие файлы мост держит во временном файле, пока загружает, — нужно больше свободного места.",
+		"open":     "Открыть в Telegram",
+		"file":     "файл",
+		"no_limit": "лимит неизвестен",
+	},
+}
+
+func mediaFailureText(lang, key string) string {
+	if s, ok := mediaFailureStrings[lang][key]; ok {
+		return s
+	}
+	return mediaFailureStrings["en"][key]
+}
+
+func formatFileSize(size int64) string {
+	switch {
+	case size >= 1024*1024*1024:
+		return fmt.Sprintf("%.1f GB", float64(size)/1024/1024/1024)
+	case size >= 1024*1024:
+		return fmt.Sprintf("%.0f MB", float64(size)/1024/1024)
+	default:
+		return fmt.Sprintf("%.0f KB", float64(size)/1024)
+	}
+}
+
+// unsupportedMessagePart replaces media of a type this bridge's Telegram API layer doesn't know,
+// which Telegram sends as messageMediaUnsupported (e.g. interactive bot widgets of newer layers).
+func unsupportedMessagePart(msg *tg.Message, lang string) *bridgev2.ConvertedMessagePart {
+	body := mediaFailureText(lang, "unsupported")
+	formatted := html.EscapeString(body)
+	if link := getMessageLink(msg); link != "" {
+		open := mediaFailureText(lang, "open")
+		body += " " + open + ": " + link
+		formatted += fmt.Sprintf(` <a href="%s">%s</a>`, html.EscapeString(link), html.EscapeString(open))
+	}
+	return &bridgev2.ConvertedMessagePart{
+		Type: event.EventMessage,
+		Content: &event.MessageEventContent{
+			MsgType:       event.MsgNotice,
+			Body:          body,
+			Format:        event.FormatHTML,
+			FormattedBody: formatted,
+		},
+		Extra: map[string]any{
+			"fi.mau.telegram.unsupported": true,
+		},
+	}
+}
+
+// skippedMediaPart is the notice sent instead of a file that matches a skip_media rule.
+func skippedMediaPart(msg *tg.Message, document *tg.Document, lang string) *bridgev2.ConvertedMessagePart {
+	name := mediaFailureText(lang, "file")
+	for _, attr := range document.GetAttributes() {
+		if fn, ok := attr.(*tg.DocumentAttributeFilename); ok && fn.FileName != "" {
+			name = fn.FileName
+		}
+	}
+	body := fmt.Sprintf(mediaFailureText(lang, "skipped"), name, formatFileSize(document.Size))
+	formatted := html.EscapeString(body)
+	if link := getMessageLink(msg); link != "" {
+		open := mediaFailureText(lang, "open")
+		body += " " + open + ": " + link
+		formatted += fmt.Sprintf(` <a href="%s">%s</a>`, html.EscapeString(link), html.EscapeString(open))
+	}
+	return &bridgev2.ConvertedMessagePart{
+		Type: event.EventMessage,
+		Content: &event.MessageEventContent{
+			MsgType:       event.MsgNotice,
+			Body:          body,
+			Format:        event.FormatHTML,
+			FormattedBody: formatted,
+		},
+		Extra: map[string]any{"fi.mau.telegram.media_skipped": map[string]any{"size": document.Size, "name": name}},
+	}
+}
+
+// roomSkippedPhotoPart is the notice sent instead of a photo when the room's settings skip media.
+func roomSkippedPhotoPart(msg *tg.Message, lang string) *bridgev2.ConvertedMessagePart {
+	body := mediaFailureText(lang, "photo_room")
+	formatted := html.EscapeString(body)
+	if link := getMessageLink(msg); link != "" {
+		open := mediaFailureText(lang, "open")
+		body += " " + open + ": " + link
+		formatted += fmt.Sprintf(` <a href="%s">%s</a>`, html.EscapeString(link), html.EscapeString(open))
+	}
+	return &bridgev2.ConvertedMessagePart{
+		Type: event.EventMessage,
+		Content: &event.MessageEventContent{
+			MsgType:       event.MsgNotice,
+			Body:          body,
+			Format:        event.FormatHTML,
+			FormattedBody: formatted,
+		},
+		Extra: map[string]any{"fi.mau.telegram.media_skipped": map[string]any{"reason": "room_settings"}},
+	}
+}
+
+// mediaFailurePart is the notice sent instead of media that couldn't be bridged. It says why in
+// words both users and the homeserver admin understand, and links to the message in Telegram.
+func mediaFailurePart(msg *tg.Message, err error, fileName string, size, serverLimit int64, lang string) *bridgev2.ConvertedMessagePart {
+	var body string
+	if errors.Is(err, media.ErrNotEnoughDiskSpace) {
+		if fileName == "" {
+			fileName = mediaFailureText(lang, "file")
+		}
+		body = fmt.Sprintf(mediaFailureText(lang, "no_space"), fileName, formatFileSize(size))
+	} else if errors.Is(err, bridgev2.ErrMediaTooLarge) {
+		if fileName == "" {
+			fileName = mediaFailureText(lang, "file")
+		}
+		limit := mediaFailureText(lang, "no_limit")
+		if serverLimit > 0 {
+			limit = formatFileSize(serverLimit)
+		}
+		body = fmt.Sprintf(mediaFailureText(lang, "too_large"), fileName, formatFileSize(size), limit)
+	} else {
+		reason := err.Error()
+		if len(reason) > 200 {
+			reason = reason[:200] + "…"
+		}
+		body = fmt.Sprintf(mediaFailureText(lang, "failed"), reason)
+	}
+	formatted := html.EscapeString(body)
+	if link := getMessageLink(msg); link != "" {
+		open := mediaFailureText(lang, "open")
+		body += " " + open + ": " + link
+		formatted += fmt.Sprintf(` <a href="%s">%s</a>`, html.EscapeString(link), html.EscapeString(open))
+	}
+	return &bridgev2.ConvertedMessagePart{
+		Type: event.EventMessage,
+		Content: &event.MessageEventContent{
+			MsgType:       event.MsgNotice,
+			Body:          body,
+			Format:        event.FormatHTML,
+			FormattedBody: formatted,
+		},
+		Extra: map[string]any{"fi.mau.telegram.media_failed": map[string]any{
+			"too_large": errors.Is(err, bridgev2.ErrMediaTooLarge),
+			"no_space":  errors.Is(err, media.ErrNotEnoughDiskSpace),
+			"size":      size,
+			"limit":     serverLimit,
+		}},
+	}
 }
 
 func getMessageLink(msg baseTGMessage) string {
@@ -668,7 +877,7 @@ func (tc *TelegramClient) getFwdHeaderSource(ctx context.Context, fwd tg.Message
 				}
 			}
 			mxid = ghost.Intent.GetMXID()
-			fwdFromText = cmp.Or(ghost.Name, fwd.FromName, "unknown user")
+			fwdFromText = cmp.Or(ghost.Name, fwd.FromName, tc.tl("unknown user"))
 		}
 		fwdFromHTML = fmt.Sprintf(
 			`<a href="%s">%s</a>`,
@@ -676,10 +885,10 @@ func (tc *TelegramClient) getFwdHeaderSource(ctx context.Context, fwd tg.Message
 			html.EscapeString(fwdFromText),
 		)
 	case *tg.PeerChannel, *tg.PeerChat:
-		unknownType := "unknown chat"
+		unknownType := tc.tl("unknown chat")
 		var channelID int64
 		if ch, ok := from.(*tg.PeerChannel); ok {
-			unknownType = "unknown channel"
+			unknownType = tc.tl("unknown channel")
 			channelID = ch.ChannelID
 		}
 		portal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, tc.makePortalKeyFromPeer(from, 0))
@@ -719,7 +928,7 @@ func (tc *TelegramClient) getFwdHeaderSource(ctx context.Context, fwd tg.Message
 		fwdFromHTML = fmt.Sprintf("<strong>%s</strong>", html.EscapeString(fwd.FromName))
 	}
 	if fwdFromText == "" {
-		fwdFromText = "unknown source"
+		fwdFromText = tc.tl("unknown source")
 		fwdFromHTML = fwdFromText
 	}
 	return
@@ -742,7 +951,7 @@ func (tc *TelegramClient) addForwardHeader(ctx context.Context, part *bridgev2.C
 		existingBodyLines = append([]string{"\n"}, existingBodyLines...)
 	}
 	part.Content.Body = fmt.Sprintf(
-		"Forwarded message from %s%s",
+		tc.tl("Forwarded message from %s%s"),
 		fwdFromText, strings.Join(existingBodyLines, "\n"),
 	)
 	existingFormattedBody := part.Content.FormattedBody
@@ -750,7 +959,7 @@ func (tc *TelegramClient) addForwardHeader(ctx context.Context, part *bridgev2.C
 		existingFormattedBody = fmt.Sprintf("<br><blockquote data-telegram-forward>%s</blockquote>", existingFormattedBody)
 	}
 	part.Content.FormattedBody = fmt.Sprintf(
-		"Forwarded message from %s%s",
+		tc.tl("Forwarded message from %s%s"),
 		fwdFromHTML, existingFormattedBody,
 	)
 	return nil
@@ -777,7 +986,13 @@ func (tc *TelegramClient) parseBodyAndHTML(ctx context.Context, message string, 
 	return telegramfmt.Parse(ctx, message, entities, tc.telegramFmtParams.WithCustomEmojis(customEmojis))
 }
 
-func (tc *TelegramClient) parseRichText(ctx context.Context, message *tg.RichMessage) *event.MessageEventContent {
+func (tc *TelegramClient) parseRichText(
+	ctx context.Context,
+	portal *bridgev2.Portal,
+	intent bridgev2.MatrixAPI,
+	msg *tg.Message,
+	message *tg.RichMessage,
+) (*event.MessageEventContent, []*bridgev2.ConvertedMessagePart) {
 	customEmojiIDs := telegramfmt.FindRichTextCustomEmojis(message.Blocks)
 	customEmojis, err := tc.transferEmojisToMatrix(ctx, customEmojiIDs)
 	if err != nil {
@@ -785,7 +1000,109 @@ func (tc *TelegramClient) parseRichText(ctx context.Context, message *tg.RichMes
 			Ints64("emoji_ids", customEmojiIDs).
 			Msg("Failed to transfer custom emojis to Matrix")
 	}
-	return telegramfmt.ParseRichText(ctx, message, tc.telegramFmtParams.WithCustomEmojis(customEmojis))
+	richMedia := telegramfmt.FindRichTextMedia(message.Blocks)
+	photos := tc.transferRichPhotos(ctx, portal, intent, message, richMedia.PhotoIDs)
+	parts := tc.convertRichDocuments(ctx, portal, intent, msg, message, richMedia.DocumentIDs)
+	params := tc.telegramFmtParams.WithCustomEmojis(customEmojis).WithRichPhotos(photos)
+	return telegramfmt.ParseRichText(ctx, message, params), parts
+}
+
+// transferRichPhotos uploads the photos shown by rich message blocks so that they can be put inline.
+// Photos that fail, or would be encrypted (inline images can't be), are left out and shown as a
+// placeholder.
+func (tc *TelegramClient) transferRichPhotos(
+	ctx context.Context,
+	portal *bridgev2.Portal,
+	intent bridgev2.MatrixAPI,
+	message *tg.RichMessage,
+	photoIDs []int64,
+) map[int64]telegramfmt.RichPhoto {
+	if len(photoIDs) == 0 {
+		return nil
+	}
+	log := zerolog.Ctx(ctx)
+	out := make(map[int64]telegramfmt.RichPhoto, len(photoIDs))
+	for _, photoID := range photoIDs {
+		if _, done := out[photoID]; done {
+			continue
+		}
+		photo := findRichMessagePhoto(message, photoID)
+		if photo == nil {
+			log.Warn().Int64("photo_id", photoID).Msg("Photo of rich message block not found in message")
+			continue
+		}
+		uri, encrypted, info, err := media.NewTransferer(tc.client.API()).
+			WithRoomID(portal.MXID).
+			WithPhoto(photo).
+			Transfer(ctx, tc.main.Store, intent)
+		if err != nil {
+			log.Err(err).Int64("photo_id", photoID).Msg("Failed to transfer photo of rich message")
+			continue
+		} else if encrypted != nil || uri == "" {
+			continue
+		}
+		rp := telegramfmt.RichPhoto{URL: uri}
+		if info != nil {
+			rp.Width, rp.Height = info.Width, info.Height
+		}
+		out[photoID] = rp
+	}
+	return out
+}
+
+func findRichMessagePhoto(message *tg.RichMessage, photoID int64) *tg.Photo {
+	for _, pc := range message.Photos {
+		if photo, ok := pc.(*tg.Photo); ok && photo.ID == photoID {
+			return photo
+		}
+	}
+	return nil
+}
+
+// convertRichDocuments converts the videos and audio of rich message blocks into separate message
+// parts.
+// messageChat returns the chat a message is in. It isn't always the portal's chat: comments are
+// mirrored into the channel room from its discussion group, and their media has to be fetched from
+// there.
+func messageChat(portal *bridgev2.Portal, msg *tg.Message) (ids.PeerType, int64, error) {
+	if msg.PeerID != nil {
+		return ids.PeerTypeAndID(msg.PeerID)
+	}
+	peerType, chatID, _, err := ids.ParsePortalID(portal.ID)
+	return peerType, chatID, err
+}
+
+func (tc *TelegramClient) convertRichDocuments(
+	ctx context.Context,
+	portal *bridgev2.Portal,
+	intent bridgev2.MatrixAPI,
+	msg *tg.Message,
+	message *tg.RichMessage,
+	documentIDs []int64,
+) (parts []*bridgev2.ConvertedMessagePart) {
+	seen := make(map[int64]struct{}, len(documentIDs))
+	for _, documentID := range documentIDs {
+		if _, ok := seen[documentID]; ok {
+			continue
+		}
+		seen[documentID] = struct{}{}
+		var document *tg.Document
+		for _, dc := range message.Documents {
+			if doc, ok := dc.(*tg.Document); ok && doc.ID == documentID {
+				document = doc
+				break
+			}
+		}
+		if document == nil {
+			zerolog.Ctx(ctx).Warn().Int64("document_id", documentID).Msg("Document of rich message block not found in message")
+			continue
+		}
+		part, _ := tc.convertMediaRequiringUpload(ctx, portal, intent, msg, &tg.MessageMediaDocument{Document: document}, false)
+		if part != nil {
+			parts = append(parts, part)
+		}
+	}
+	return parts
 }
 
 func (tc *TelegramClient) webpageToBeeperLinkPreview(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, msg *tg.Message, msgMedia tg.MessageMediaClass) (preview *event.BeeperLinkPreview, err error) {
@@ -805,8 +1122,8 @@ func (tc *TelegramClient) webpageToBeeperLinkPreview(ctx context.Context, portal
 	if photo, ok := webpage.Photo.(*tg.Photo); ok && (!tc.main.Config.VideoURLPreviewAsFile || unwrapWebPage(msgMedia) == nil) {
 		var fileInfo *event.FileInfo
 		transferer := media.NewTransferer(tc.client.API()).WithPhoto(photo)
-		if tc.main.useDirectMedia {
-			preview.ImageURL, fileInfo, err = transferer.DirectDownloadURL(ctx, tc.telegramUserID, portal, msg.ID, true, 0)
+		if peerType, chatID, chatErr := messageChat(portal, msg); chatErr == nil && tc.main.shouldUseDirectMediaForPortal(portal) {
+			preview.ImageURL, fileInfo, err = transferer.DirectDownloadURL(ctx, tc.main.Bridge, tc.telegramUserID, peerType, chatID, msg.ID, true, 0)
 		} else {
 			preview.ImageURL, preview.ImageEncryption, fileInfo, err = transferer.Transfer(ctx, tc.main.Store, intent)
 		}
@@ -859,6 +1176,16 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 		Str("portal_id", string(portal.ID)).
 		Int("msg_id", msgID).
 		Logger()
+	useDirectMedia := tc.main.shouldUseDirectMediaForPortal(portal)
+	peerType, chatID, err := messageChat(portal, msg)
+	knownChat := err == nil
+	if err != nil {
+		log.Err(err).Msg("Failed to get the chat of the message, not using direct media")
+		useDirectMedia = false
+	}
+	// encryptedDirectSize is the size of a document that may be served on request in an encrypted room
+	// (encrypted_direct_media), 0 for media that has to be uploaded.
+	var encryptedDirectSize int64
 	eventType := event.EventMessage
 	var content event.MessageEventContent
 	var telegramMediaID int64
@@ -900,7 +1227,7 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 							Type: event.EventMessage,
 							Content: &event.MessageEventContent{
 								MsgType: event.MsgNotice,
-								Body:    fmt.Sprintf("You received a view once %s. For added privacy, you can only open it on the Telegram app.", typeName),
+								Body:    tc.tl(fmt.Sprintf("You received a view once %s. For added privacy, you can only open it on the Telegram app.", typeName)),
 							},
 						}
 						return
@@ -932,7 +1259,7 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 				Type: event.EventMessage,
 				Content: &event.MessageEventContent{
 					MsgType: event.MsgNotice,
-					Body:    "Unsupported photo message. Check Telegram app.",
+					Body:    tc.tl("Unsupported photo message. Check Telegram app."),
 				},
 			}
 			return
@@ -952,8 +1279,8 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 			thumbnailTransferer := media.NewTransferer(tc.client.API()).
 				WithRoomID(portal.MXID).
 				WithPhoto(photo)
-			if tc.main.useDirectMedia {
-				thumbnailURL, thumbnailInfo, err = thumbnailTransferer.DirectDownloadURL(ctx, tc.telegramUserID, portal, msgID, true, photo.ID)
+			if useDirectMedia {
+				thumbnailURL, thumbnailInfo, err = thumbnailTransferer.DirectDownloadURL(ctx, tc.main.Bridge, tc.telegramUserID, peerType, chatID, msgID, true, photo.ID)
 				if err != nil {
 					log.Err(err).Msg("Failed to create direct download URL for thumbnail")
 				}
@@ -979,12 +1306,24 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 				Type: event.EventMessage,
 				Content: &event.MessageEventContent{
 					MsgType: event.MsgNotice,
-					Body:    "Unsupported document message. Check Telegram app.",
+					Body:    tc.tl("Unsupported document message. Check Telegram app."),
 				},
 			}
 			return
 		}
 		telegramMediaID = document.GetID()
+		if tc.main.Config.ShouldSkipMedia(string(portal.ID), string(ids.GetMessageIDFromMessage(msg)), document.Size) {
+			log.Info().Int64("size", document.Size).Msg("Not bridging file, it matches a skip_media rule")
+			converted = skippedMediaPart(msg, document, tc.folderSpaces.language())
+			return
+		}
+		if skipMediaByRoomSettings(portal, document.Size) {
+			log.Info().Int64("size", document.Size).Msg("Not bridging file because of the room's settings")
+			converted = skippedMediaPart(msg, document, tc.folderSpaces.language())
+			converted.Content.Body = strings.Replace(converted.Content.Body, mediaFailureText(tc.folderSpaces.language(), "by_admin"), mediaFailureText(tc.folderSpaces.language(), "by_room"), 1)
+			converted.Content.FormattedBody = strings.Replace(converted.Content.FormattedBody, mediaFailureText(tc.folderSpaces.language(), "by_admin"), mediaFailureText(tc.folderSpaces.language(), "by_room"), 1)
+			return
+		}
 
 		content.MsgType = event.MsgFile
 		defaultFileName := "file_document"
@@ -1020,7 +1359,7 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 					}
 				}
 				if a.Voice {
-					defaultFileName = "Voice message"
+					defaultFileName = tc.tl("Voice message")
 					content.MSC3245Voice = &event.MSC3245Voice{}
 				} else {
 					defaultFileName = "audio_document"
@@ -1087,8 +1426,8 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 				WithRoomID(portal.MXID).
 				WithPhoto(msgMedia.VideoCover.(*tg.Photo))
 		}
-		if tc.main.useDirectMedia && thumbnailTransferer != nil {
-			thumbnailURL, thumbnailInfo, err = thumbnailTransferer.DirectDownloadURL(ctx, tc.telegramUserID, portal, msgID, true, document.ID)
+		if useDirectMedia && thumbnailTransferer != nil {
+			thumbnailURL, thumbnailInfo, err = thumbnailTransferer.DirectDownloadURL(ctx, tc.main.Bridge, tc.telegramUserID, peerType, chatID, msgID, true, document.ID)
 			if err != nil {
 				log.Err(err).Msg("Failed to create direct download URL for thumbnail")
 			}
@@ -1106,33 +1445,74 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 		mediaTransferer = transferer.
 			WithFilename(content.Body).
 			WithDocument(msgMedia.Document, false)
+		if !isSticker {
+			// Stickers may be converted, which doesn't give the same bytes every time.
+			encryptedDirectSize = document.Size
+		}
 	default:
 		converted = &bridgev2.ConvertedMessagePart{
 			Type: event.EventMessage,
 			Content: &event.MessageEventContent{
 				MsgType: event.MsgNotice,
-				Body:    "Unsupported media message. Check Telegram app.",
+				Body:    tc.tl("Unsupported media message. Check Telegram app."),
 			},
 		}
 		return
 	}
 
-	var err error
-	if tc.main.useDirectMedia {
-		content.URL, content.Info, err = mediaTransferer.DirectDownloadURL(ctx, tc.telegramUserID, portal, msgID, false, telegramMediaID)
+	if useDirectMedia {
+		content.URL, content.Info, err = mediaTransferer.DirectDownloadURL(ctx, tc.main.Bridge, tc.telegramUserID, peerType, chatID, msgID, false, telegramMediaID)
 		if err != nil {
 			log.Err(err).Msg("Failed to create direct download URL for media")
 		}
+	} else if knownChat && encryptedDirectSize > 0 && tc.shouldUseEncryptedDirectMedia(ctx, portal, encryptedDirectSize) {
+		file, info, err := tc.encryptedDirectMediaFile(ctx, mediaTransferer, ids.DirectMediaInfo{
+			PeerType:  peerType,
+			PeerID:    chatID,
+			UserID:    tc.telegramUserID,
+			MessageID: int64(msgID),
+			ID:        telegramMediaID,
+		})
+		if err != nil {
+			log.Err(err).Msg("Failed to prepare encrypted direct media, uploading the file instead")
+		} else {
+			content.File, content.Info = file, info
+		}
 	}
-	if content.URL == "" {
-		content.URL, content.File, content.Info, err = mediaTransferer.Transfer(ctx, tc.main.Store, intent)
+	if content.URL == "" && content.File == nil {
+		var expectedSize int64
+		if content.Info != nil {
+			expectedSize = int64(content.Info.Size)
+		}
+		var info *event.FileInfo
+		for attempt := 0; ; attempt++ {
+			content.URL, content.File, info, err = mediaTransferer.Transfer(ctx, tc.main.Store, intent)
+			if err == nil || !isRetryableMediaError(err) || attempt >= len(mediaRetryDelays) {
+				break
+			}
+			log.Warn().Err(err).
+				Int("attempt", attempt+1).
+				Stringer("retry_in", mediaRetryDelays[attempt]).
+				Msg("Failed to transfer media, retrying")
+			select {
+			case <-ctx.Done():
+			case <-time.After(mediaRetryDelays[attempt]):
+			}
+			if ctx.Err() != nil {
+				break
+			}
+		}
+		if info != nil {
+			content.Info = info
+			expectedSize = int64(info.Size)
+		}
 		if err != nil {
 			if tgerr.Is(err, tg.ErrFileReferenceExpired) && allowRefetch {
 				log.Warn().Err(err).Msg("Failed to transfer media, trying to refetch from message")
-				peerType, peerID, _, err := ids.ParsePortalID(portal.ID)
+				peerType, chatID, err := messageChat(portal, msg)
 				if err != nil {
-					log.Err(err).Msg("Failed to parse portal ID to refetch media")
-				} else if msgMedia, err = tc.refetchMedia(ctx, peerType, peerID, msgID); err != nil {
+					log.Err(err).Msg("Failed to get chat to refetch media from")
+				} else if msgMedia, err = tc.refetchMedia(ctx, peerType, chatID, msgID); err != nil {
 					log.Err(err).Msg("Failed to refetch media after file reference expired error")
 				} else {
 					return tc.convertMediaRequiringUpload(ctx, portal, intent, msg, msgMedia, false)
@@ -1140,16 +1520,7 @@ func (tc *TelegramClient) convertMediaRequiringUpload(
 			} else {
 				log.Err(err).Msg("Failed to transfer media")
 			}
-			converted = &bridgev2.ConvertedMessagePart{
-				Type: event.EventMessage,
-				Content: &event.MessageEventContent{
-					MsgType: event.MsgNotice,
-					Body:    "Failed to transfer media. Check Telegram app.",
-				},
-			}
-			if errors.Is(err, bridgev2.ErrMediaTooLarge) {
-				converted.Content.Body = fmt.Sprintf("Too large file %s (%.2f MiB)", content.GetFileName(), float64(content.Info.Size)/1024/1024)
-			}
+			converted = mediaFailurePart(msg, err, content.GetFileName(), expectedSize, tc.main.maxFileSize, tc.folderSpaces.language())
 			return
 		}
 	}
@@ -1197,7 +1568,7 @@ func (tc *TelegramClient) convertContact(media tg.MessageMediaClass) *bridgev2.C
 
 	content := event.MessageEventContent{
 		MsgType: event.MsgText,
-		Body:    fmt.Sprintf("Shared contact info for %s: %s", name, formattedPhone),
+		Body:    fmt.Sprintf(tc.tl("Shared contact info for %s: %s"), name, formattedPhone),
 	}
 	if contact.UserID > 0 {
 		content.Format = event.FormatHTML
@@ -1228,14 +1599,14 @@ type hasGeo interface {
 	GetGeo() tg.GeoPointClass
 }
 
-func convertLocation(media tg.MessageMediaClass) *bridgev2.ConvertedMessagePart {
+func convertLocation(media tg.MessageMediaClass, t func(string) string) *bridgev2.ConvertedMessagePart {
 	g, ok := media.(hasGeo)
 	if !ok || g.GetGeo().TypeID() != tg.GeoPointTypeID {
 		return &bridgev2.ConvertedMessagePart{
 			Type: event.EventMessage,
 			Content: &event.MessageEventContent{
 				MsgType: event.MsgNotice,
-				Body:    "Unsupported location message. Check Telegram app.",
+				Body:    t("Unsupported location message. Check Telegram app."),
 			},
 		}
 	}
@@ -1260,13 +1631,13 @@ func convertLocation(media tg.MessageMediaClass) *bridgev2.ConvertedMessagePart 
 	extra := map[string]any{}
 	var note string
 	if media.TypeID() == tg.MessageMediaGeoLiveTypeID {
-		note = "Live Location (see your Telegram client for live updates)"
+		note = t("Live Location (see your Telegram client for live updates)")
 	} else if venue, ok := media.(*tg.MessageMediaVenue); ok {
 		note = venue.Title
 		body = fmt.Sprintf("%s (%s)", venue.Address, body)
 		extra["fi.mau.telegram.venue_id"] = venue.VenueID
 	} else {
-		note = "Location"
+		note = t("Location")
 	}
 
 	extra["org.matrix.msc3488.location"] = map[string]any{
@@ -1309,9 +1680,9 @@ func (tc *TelegramClient) convertPoll(ctx context.Context, media tg.MessageMedia
 		Type: event.EventMessage,
 		Content: &event.MessageEventContent{
 			MsgType:       event.MsgText,
-			Body:          fmt.Sprintf("Poll: %s\n%s\nOpen the Telegram app to vote.", question.Text, strings.Join(textAnswers, "\n")),
+			Body:          fmt.Sprintf(tc.tl("Poll: %s\n%s\nOpen the Telegram app to vote."), question.Text, strings.Join(textAnswers, "\n")),
 			Format:        event.FormatHTML,
-			FormattedBody: fmt.Sprintf(`<strong>Poll</strong>: %s<ol>%s</ol>Open the Telegram app to vote.`, questionHTML, htmlAnswers.String()),
+			FormattedBody: fmt.Sprintf(tc.tl("<strong>Poll</strong>: %s<ol>%s</ol>Open the Telegram app to vote."), questionHTML, htmlAnswers.String()),
 		},
 	}
 	if !tc.main.Config.ExtEvPolls || tc.metadata.IsBot || len(msc3381Answers) != len(poll.Poll.Answers) {
@@ -1349,7 +1720,7 @@ func (tc *TelegramClient) telegramToMatrixText(ctx context.Context, text tg.Text
 	return
 }
 
-func convertDice(media tg.MessageMediaClass) *bridgev2.ConvertedMessagePart {
+func convertDice(media tg.MessageMediaClass, t func(string) string) *bridgev2.ConvertedMessagePart {
 	roll := media.(*tg.MessageMediaDice)
 
 	var result string
@@ -1358,13 +1729,13 @@ func convertDice(media tg.MessageMediaClass) *bridgev2.ConvertedMessagePart {
 
 	switch roll.Emoticon {
 	case "🎯":
-		text.WriteString(" Dart throw")
+		text.WriteString(t(" Dart throw"))
 	case "🎲":
-		text.WriteString(" Dice roll")
+		text.WriteString(t(" Dice roll"))
 	case "🏀":
-		text.WriteString(" Basketball throw")
+		text.WriteString(t(" Basketball throw"))
 	case "🎰":
-		text.WriteString(" Slot machine")
+		text.WriteString(t(" Slot machine"))
 		emojis := map[int]string{
 			0: "🍫",
 			1: "🍒",
@@ -1374,7 +1745,7 @@ func convertDice(media tg.MessageMediaClass) *bridgev2.ConvertedMessagePart {
 		res := roll.Value - 1
 		result = fmt.Sprintf("%s %s %s", emojis[res%4], emojis[res/4%4], emojis[res/16])
 	case "🎳":
-		text.WriteString(" Bowling")
+		text.WriteString(t(" Bowling"))
 		result = map[int]string{
 			1: "miss",
 			2: "1 pin down",
@@ -1384,7 +1755,7 @@ func convertDice(media tg.MessageMediaClass) *bridgev2.ConvertedMessagePart {
 			6: "strike 🎉",
 		}[roll.Value]
 	case "⚽":
-		text.WriteString(" Football kick")
+		text.WriteString(t(" Football kick"))
 		result = map[int]string{
 			1: "miss",
 			2: "hit the woodwork",
@@ -1394,8 +1765,9 @@ func convertDice(media tg.MessageMediaClass) *bridgev2.ConvertedMessagePart {
 		}[roll.Value]
 	}
 
-	text.WriteString(" result: ")
+	text.WriteString(t(" result: "))
 	if len(result) > 0 {
+		result = t(result)
 		text.WriteString(result)
 		text.WriteString(fmt.Sprintf(" (%d)", roll.Value))
 	} else {
@@ -1419,14 +1791,14 @@ func convertDice(media tg.MessageMediaClass) *bridgev2.ConvertedMessagePart {
 	}
 }
 
-func convertGame(media tg.MessageMediaClass) *bridgev2.ConvertedMessagePart {
+func convertGame(media tg.MessageMediaClass, t func(string) string) *bridgev2.ConvertedMessagePart {
 	// TODO (PLAT-25562) provide a richer experience for the game
 	game := media.(*tg.MessageMediaGame)
 	return &bridgev2.ConvertedMessagePart{
 		Type: event.EventMessage,
 		Content: &event.MessageEventContent{
 			MsgType: event.MsgText,
-			Body:    fmt.Sprintf("Game: %s. Open the Telegram app to play.", game.Game.Title),
+			Body:    fmt.Sprintf(t("Game: %s. Open the Telegram app to play."), game.Game.Title),
 		},
 	}
 }
@@ -1436,7 +1808,7 @@ func (tc *TelegramClient) convertUserProfilePhoto(ctx context.Context, user *tg.
 		ID: ids.MakeAvatarID(photo.PhotoID),
 	}
 
-	if tc.main.useDirectMedia {
+	if tc.main.shouldUseDirectMediaForPeerType(ids.PeerTypeUser) {
 		info := ids.DirectMediaInfo{
 			PeerType: ids.PeerTypeUser,
 			PeerID:   user.ID,
@@ -1494,23 +1866,23 @@ func (tc *TelegramClient) convertChatPhoto(chat tg.InputPeerClass, rawChatPhoto 
 	avatar := &bridgev2.Avatar{
 		ID: ids.MakeAvatarID(chatPhoto.PhotoID),
 	}
+	var peerID int64
+	var peerType ids.PeerType
+	switch typedChat := chat.(type) {
+	case *tg.InputPeerChannel:
+		peerID = typedChat.ChannelID
+		peerType = ids.PeerTypeChannel
+	case *tg.InputPeerChat:
+		peerID = typedChat.ChatID
+		peerType = ids.PeerTypeChat
+	case *tg.InputPeerUser:
+		peerID = typedChat.UserID
+		peerType = ids.PeerTypeUser
+	default:
+		return nil, fmt.Errorf("unsupported chat type for chat photo: %T", chat)
+	}
 
-	if tc.main.useDirectMedia {
-		var peerID int64
-		var peerType ids.PeerType
-		switch typedChat := chat.(type) {
-		case *tg.InputPeerChannel:
-			peerID = typedChat.ChannelID
-			peerType = ids.PeerTypeChannel
-		case *tg.InputPeerChat:
-			peerID = typedChat.ChatID
-			peerType = ids.PeerTypeChat
-		case *tg.InputPeerUser:
-			peerID = typedChat.UserID
-			peerType = ids.PeerTypeUser
-		default:
-			return nil, fmt.Errorf("unsupported chat type for chat photo: %T", chat)
-		}
+	if tc.main.shouldUseDirectMediaForPeerType(peerType) {
 		mediaID, err := ids.DirectMediaInfo{
 			PeerType: peerType,
 			PeerID:   peerID,
@@ -1545,7 +1917,7 @@ func (tc *TelegramClient) convertPhoto(ctx context.Context, peerType ids.PeerTyp
 		ID: ids.MakeAvatarID(photo.GetID()),
 	}
 
-	if tc.main.useDirectMedia {
+	if tc.main.shouldUseDirectMediaForPeerType(peerType) {
 		mediaID, err := ids.DirectMediaInfo{
 			PeerType: peerType,
 			PeerID:   peerID,

@@ -135,10 +135,6 @@ type TelegramClient struct {
 	topicMembersLock sync.Mutex
 	topicMembers     map[int64]cachedChannelMembers
 
-	notifyDefaultsLock    sync.Mutex
-	notifyDefaults        map[uint32]*tg.PeerNotifySettings
-	notifyDefaultsRetryAt time.Time
-
 	forbiddenSenderChecks *exsync.Map[string, time.Time]
 
 	takeoutLock        sync.Mutex
@@ -150,10 +146,27 @@ type TelegramClient struct {
 
 	prevReactionPoll     map[networkid.PortalKey]time.Time
 	prevReactionPollLock sync.Mutex
+	polls                pollState
 
 	stickerPacksByName   map[string]*stickerPackCache
 	stickerPacksByID     map[int64]*stickerPackCache
 	stickerPackCacheLock sync.Mutex
+
+	folderSpaces *folderSpaceManager
+	// channelMemberCounts caches group member counts from full channel info, so max_member_count can be
+	// checked without a getFullChannel call on every message.
+	channelMemberCounts sync.Map
+
+	// chunkedBackfill holds new messages of rooms whose forward backfill is running in chunks.
+	chunkedBackfill chunkedBackfill
+	// comments mirrors comments of channel posts into channel rooms, see comments.go.
+	comments commentManager
+	// adsRoom tracks ads sent to the ads room, see adsroom.go.
+	adsRoom adsRoomState
+	// notifyDefaults are Telegram's default notification settings, see notifydefaults.go.
+	notifyDefaults notifyDefaults
+	// seenDialogs collects the chats of a complete chat sync, see leftchats.go.
+	seenDialogs seenDialogs
 }
 
 var (
@@ -219,13 +232,13 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 
 		recentMessageRooms:    exsync.NewRingBuffer[networkid.MessageID, networkid.PortalKey](32),
 		pendingWebPages:       exsync.NewRingBuffer[networkid.MessageID, *tg.Message](32),
-		notifyDefaults:        map[uint32]*tg.PeerNotifySettings{},
 		chatMigrateSender:     exsync.NewMap[int64, bridgev2.EventSender](),
 		forbiddenSenderChecks: exsync.NewMap[string, time.Time](),
 
 		clientInitialized: exsync.NewEvent(),
 		clientDone:        exsync.NewEvent(),
 	}
+	client.folderSpaces = newFolderSpaceManager(&client)
 
 	if !login.Metadata.(*UserLoginMetadata).Session.HasAuthKey() {
 		return &client, nil
@@ -387,6 +400,9 @@ func NewTelegramClient(ctx context.Context, tc *TelegramConnector, login *bridge
 }
 
 func (tc *TelegramClient) onChannelTooLong(channelID int64) error {
+	if tc.folderSpaces.skipArchivedPeer(&tg.PeerChannel{ChannelID: channelID}) {
+		return nil
+	}
 	log := tc.userLogin.Log.With().Str("action", "resync channel after too long").Int64("channel_id", channelID).Logger()
 	ctx := log.WithContext(tc.clientCtx)
 	topics, err := tc.main.Store.Topic.GetAll(ctx, channelID)
@@ -417,26 +433,28 @@ func (tc *TelegramClient) onChannelTooLong(channelID int64) error {
 			return true, nil
 		},
 	}
-	if len(topics) > 0 {
+	isForum := len(topics) > 0
+	if isForum {
 		generalResync.GetChatInfoFunc = tc.GetChatInfo
 	} else if portal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, generalKey); err != nil {
 		return fmt.Errorf("failed to get #General portal: %w", err)
 	} else if portal != nil && portal.Metadata.(*PortalMetadata).IsForumGeneral {
+		isForum = true
 		generalResync.GetChatInfoFunc = tc.GetChatInfo
 	}
-	if err = resultToError(tc.main.Bridge.QueueRemoteEvent(tc.userLogin, generalResync)); err != nil {
+	if err = resultToError(tc.queueRemoteEvent(generalResync)); err != nil {
 		return err
 	}
 	if err := tc.syncChannelReadState(ctx, channelID); err != nil {
 		log.Err(err).Msg("Failed to sync channel read state after too long")
 	}
-	if len(topics) == 0 || tc.metadata.IsBot {
+	if !isForum || tc.metadata.IsBot {
 		return nil
 	}
 	peer, _, err := tc.inputPeerForPortalID(ctx, generalKey.ID)
 	if err != nil {
 		log.Err(err).Msg("Failed to get input peer to sync forum topics")
-	} else if err = tc.syncForumTopics(ctx, peer.(*tg.InputPeerChannel), oldestLastMessageID, tgerr.FloodWaitWithMaxDuration(5*time.Second)); tgerr.Is(err, "CHANNEL_FORUM_MISSING") {
+	} else if err = tc.recoverForumTopics(ctx, peer.(*tg.InputPeerChannel), oldestLastMessageID, tgerr.FloodWaitWithMaxDuration(5*time.Second)); tgerr.Is(err, "CHANNEL_FORUM_MISSING") {
 		log.Debug().Msg("Channel is no longer a forum, not syncing topics")
 	} else if err != nil {
 		log.Err(err).Msg("Failed to sync forum topics")
@@ -642,19 +660,30 @@ func (tc *TelegramClient) Connect(ctx context.Context) {
 func (tc *TelegramClient) runInBackground(ctx context.Context) {
 	log := zerolog.Ctx(ctx)
 	err := tc.client.Run(ctx, func(ctx context.Context) error {
-		tc.notifyDefaultsLock.Lock()
-		clear(tc.notifyDefaults)
-		tc.notifyDefaultsRetryAt = time.Time{}
-		tc.notifyDefaultsLock.Unlock()
-		if !tc.metadata.IsBot {
-			for _, scope := range []tg.InputNotifyPeerClass{&tg.InputNotifyUsers{}, &tg.InputNotifyChats{}, &tg.InputNotifyBroadcasts{}} {
-				tc.getNotifyDefaults(ctx, scope)
-			}
-		}
 		tc.clientInitialized.Set()
 		if tc.reactionCapsStale.CompareAndSwap(true, false) {
 			go tc.resendCapabilities(ctx)
 		}
+		tc.folderSpaces.foldersChangedAfter(folderSpacesAfterConnectDelay)
+		go tc.folderSpaces.periodicReconcile(ctx)
+		go tc.resumeChunkedBackfills(ctx)
+		if tc.adsMode() != AdsModeOn {
+			// Ads still in channel rooms from before "room" became the default.
+			go func() {
+				if _, err := tc.removeSponsoredMessages(ctx, true); err != nil {
+					zerolog.Ctx(ctx).Err(err).Msg("Failed to remove ads from channel rooms")
+				}
+			}()
+		}
+		go func() {
+			// After the startup sync has had time to run.
+			select {
+			case <-time.After(2 * time.Minute):
+				tc.syncExistingComments(ctx)
+			case <-ctx.Done():
+			}
+		}()
+		go tc.pollCommentsInBackground(ctx)
 		// If takeout dialog sync is enabled, we assume it'll resume from a getTakeoutID call.
 		// If not, resume dialog sync manually here.
 		if !tc.isNewLogin && !tc.main.Config.Takeout.DialogSync && !tc.metadata.IsBot {
@@ -744,6 +773,8 @@ func (tc *TelegramClient) LogoutRemote(ctx context.Context) {
 	}
 
 	tc.Disconnect()
+
+	tc.folderSpaces.deleteSubspaces(ctx)
 
 	log.Info().Msg("Deleting user state")
 

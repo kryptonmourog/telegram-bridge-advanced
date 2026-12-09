@@ -6,6 +6,8 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
+
+	"go.mau.fi/mautrix-telegram/pkg/gotd/tg"
 )
 
 func TestSequenceBox(t *testing.T) {
@@ -227,4 +229,34 @@ func TestSequenceBoxApplyPending(t *testing.T) {
 		require.Equal(t, test.PendingAfter, box.pending)
 		require.Equal(t, test.Applied, applied)
 	}
+}
+
+func TestWidgetUpdateReleasesFollowingMessage(t *testing.T) {
+	var delivered []tg.UpdateClass
+	box := newSequenceBox(sequenceConfig{
+		InitialState: 10,
+		Apply: func(_ context.Context, _ int, pending []update) error {
+			for _, item := range pending {
+				switch u := item.Value.(type) {
+				case *tg.UpdateNewMessage:
+					delivered = append(delivered, u)
+				}
+			}
+			return nil
+		},
+		Logger: zaptest.NewLogger(t),
+	})
+	widget := &tg.UpdateMessageWidgetData{Pts: 11, PtsCount: 1}
+	message := &tg.UpdateNewMessage{Pts: 12, PtsCount: 1}
+	for i, item := range []tg.UpdateClass{message, widget, message} {
+		pts, count, ok := tg.IsPtsUpdate(item)
+		require.True(t, ok)
+		require.NoError(t, box.Handle(t.Context(), update{Value: item, State: pts, Count: count}))
+		if i == 0 {
+			require.Empty(t, delivered)
+			require.Equal(t, 10, box.State())
+		}
+	}
+	require.Equal(t, 12, box.State())
+	require.Equal(t, []tg.UpdateClass{message}, delivered)
 }

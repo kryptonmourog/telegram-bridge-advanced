@@ -107,7 +107,7 @@ func (pl *PhoneLogin) SubmitUserInput(ctx context.Context, input map[string]stri
 	}
 }
 
-func phoneCodeStep(codeType tg.AuthSentCodeTypeClass) (*bridgev2.LoginStep, error) {
+func phoneCodeStep(codeType tg.AuthSentCodeTypeClass, translate func(string) string) (*bridgev2.LoginStep, error) {
 	description := msgFieldCodeDescriptionApp.Message()
 	switch typedCodeType := codeType.(type) {
 	case *tg.AuthSentCodeTypeSMS, *tg.AuthSentCodeTypeSMSWord, *tg.AuthSentCodeTypeSMSPhrase:
@@ -116,8 +116,10 @@ func phoneCodeStep(codeType tg.AuthSentCodeTypeClass) (*bridgev2.LoginStep, erro
 		description = msgFieldCodeDescriptionCall.Message()
 	case *tg.AuthSentCodeTypeEmailCode:
 		description = msgFieldCodeDescriptionEmail.Render(l10n.Params{"email": typedCodeType.EmailPattern})
+		description.Text = fmt.Sprintf(translate("The code was sent to your email (%s)"), typedCodeType.EmailPattern)
 	case *tg.AuthSentCodeTypeFragmentSMS:
 		description = msgFieldCodeDescriptionFragment.Render(l10n.Params{"url": typedCodeType.URL})
+		description.Text = fmt.Sprintf(translate("The code was sent to your Fragment account (%s)"), typedCodeType.URL)
 	case *tg.AuthSentCodeTypeSetUpEmailRequired:
 		return nil, ErrLoginEmailRequired
 	}
@@ -178,7 +180,7 @@ func (pl *PhoneLogin) submitNumber(ctx context.Context, phone string) (*bridgev2
 			Type("next_type", s.NextType).
 			Int("timeout", s.Timeout).
 			Msg("Login code sent")
-		return phoneCodeStep(s.Type)
+		return phoneCodeStep(s.Type, pl.t)
 	case *tg.AuthSentCodeSuccess:
 		switch authorization := s.Authorization.(type) {
 		case *tg.AuthAuthorization:
@@ -197,7 +199,7 @@ func (pl *PhoneLogin) submitCode(ctx context.Context, code string) (*bridgev2.Lo
 	if pl.client == nil {
 		return nil, fmt.Errorf("unexpected state: client is nil when submitting phone code")
 	} else if code == "" {
-		return phoneCodeStep(pl.codeType)
+		return phoneCodeStep(pl.codeType, pl.t)
 	}
 	authorization, err := pl.client.Auth().SignIn(ctx, pl.phone, code, pl.hash)
 	if errors.Is(err, auth.ErrPasswordAuthNeeded) {

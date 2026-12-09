@@ -285,11 +285,11 @@ func (tc *TelegramClient) SearchUsers(ctx context.Context, query string) (resp [
 	return resp, nil
 }
 
-func (tc *TelegramClient) GetContactList(ctx context.Context) (resp []*bridgev2.ResolveIdentifierResponse, err error) {
+// getContactsCached returns the contact list, refreshing it from Telegram at most every 10 minutes.
+func (tc *TelegramClient) getContactsCached(ctx context.Context) (contacts *tg.ContactsContacts, fresh bool, err error) {
 	tc.contactsLock.Lock()
 	defer tc.contactsLock.Unlock()
-	var fresh bool
-	if time.Since(tc.lastContactReq) > 10*time.Minute {
+	if tc.cachedContacts == nil || time.Since(tc.lastContactReq) > 10*time.Minute {
 		_, err = APICallWithOnlyUserUpdates(ctx, tc, func() (*tg.ContactsContacts, error) {
 			c, err := tc.client.API().ContactsGetContacts(ctx, tc.cachedContactsHash)
 			if err != nil {
@@ -320,11 +320,18 @@ func (tc *TelegramClient) GetContactList(ctx context.Context) (resp []*bridgev2.
 		})
 		if err != nil {
 			tc.cachedContactsHash = 0
-			return nil, err
+			return nil, false, err
 		}
 		tc.lastContactReq = time.Now()
 	}
-	contacts := tc.cachedContacts
+	return tc.cachedContacts, fresh, nil
+}
+
+func (tc *TelegramClient) GetContactList(ctx context.Context) (resp []*bridgev2.ResolveIdentifierResponse, err error) {
+	contacts, fresh, err := tc.getContactsCached(ctx)
+	if err != nil {
+		return nil, err
+	}
 	users := map[int64]tg.UserClass{}
 	for _, user := range contacts.GetUsers() {
 		users[user.GetID()] = user

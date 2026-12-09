@@ -393,10 +393,12 @@ func (bl *baseLogin) finalizeLogin(
 		}
 	}()
 
+	instructions := msgStepCompleteInstructions.Render(l10n.Params{"name": ul.RemoteName, "id": self.ID})
+	instructions.Text = fmt.Sprintf(client.tl("Successfully logged in as %s (`%d`)"), ul.RemoteName, self.ID)
 	return &bridgev2.LoginStep{
 		Type:         bridgev2.LoginStepTypeComplete,
 		StepID:       LoginStepIDComplete,
-		Instructions: msgStepCompleteInstructions.Render(l10n.Params{"name": ul.RemoteName, "id": self.ID}),
+		Instructions: instructions,
 		CompleteParams: &bridgev2.LoginCompleteParams{
 			UserLoginID: ul.ID,
 			UserLogin:   ul,

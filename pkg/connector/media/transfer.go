@@ -328,10 +328,27 @@ func (t *ReadyTransferer) Transfer(ctx context.Context, db *store.Container, int
 		return file.MXC, nil, &t.inner.fileInfo, nil
 	}
 
+	waitForMediaConfig(ctx, intent, int64(t.inner.fileInfo.Size))
+	streamTo, encryptStream := t.directUploadIntent(ctx, intent)
+	if streamTo == nil {
+		// The size of documents is known before downloading, check that the file fits on the disk.
+		if err = checkTempDiskSpace(int64(t.inner.fileInfo.Size)); err != nil {
+			return "", nil, nil, err
+		}
+	}
 	var reader io.Reader
 	reader, t.inner.fileInfo.MimeType, t.inner.fileInfo.Size, err = t.Stream(ctx)
 	if err != nil {
 		return "", nil, nil, fmt.Errorf("downloading file failed: %w", err)
+	}
+	if streamTo != nil {
+		mxc, encryptedFileInfo, err = t.uploadDirectly(ctx, streamTo, reader, encryptStream)
+		if err != nil {
+			return "", nil, &t.inner.fileInfo, fmt.Errorf("failed to upload media to Matrix: %w", err)
+		}
+		// Encrypted files have no plain mxc and aren't cached, like with bridgev2's upload.
+		t.cacheUploaded(ctx, db, locationID, mxc)
+		return mxc, encryptedFileInfo, &t.inner.fileInfo, nil
 	}
 
 	needStickerConvert := t.expectedStickerConvertMime() != ""
@@ -412,21 +429,26 @@ func (t *ReadyTransferer) Transfer(ctx context.Context, db *store.Container, int
 
 	// If it's an unencrypted file, cache the MXC URI corresponding to the
 	// location ID.
-	if len(mxc) > 0 {
-		err = db.TelegramFile.Insert(ctx, &store.TelegramFile{
-			LocationID: locationID,
-			MXC:        mxc,
-			MIMEType:   t.inner.fileInfo.MimeType,
-			Size:       t.inner.fileInfo.Size,
-			Width:      t.inner.fileInfo.Width,
-			Height:     t.inner.fileInfo.Height,
-			Timestamp:  time.Now(),
-		})
-		if err != nil {
-			log.Err(err).Msg("failed to insert Telegram file into database")
-		}
-	}
+	t.cacheUploaded(ctx, db, locationID, mxc)
 	return mxc, encryptedFileInfo, &t.inner.fileInfo, nil
+}
+
+func (t *ReadyTransferer) cacheUploaded(ctx context.Context, db *store.Container, locationID store.TelegramFileLocationID, mxc id.ContentURIString) {
+	if len(mxc) == 0 {
+		return
+	}
+	err := db.TelegramFile.Insert(ctx, &store.TelegramFile{
+		LocationID: locationID,
+		MXC:        mxc,
+		MIMEType:   t.inner.fileInfo.MimeType,
+		Size:       t.inner.fileInfo.Size,
+		Width:      t.inner.fileInfo.Width,
+		Height:     t.inner.fileInfo.Height,
+		Timestamp:  time.Now(),
+	})
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("failed to insert Telegram file into database")
+	}
 }
 
 // Stream streams the media from Telegram to an [io.Reader].
@@ -559,12 +581,10 @@ func (t *ReadyTransferer) StickerDirectDownloadURL(ctx context.Context, br *brid
 	return mxc, &t.inner.fileInfo, err
 }
 
-// DirectDownloadURL returns the direct download URL for the media.
-func (t *ReadyTransferer) DirectDownloadURL(ctx context.Context, loggedInUserID int64, portal *bridgev2.Portal, msgID int, thumbnail bool, telegramMediaID int64) (id.ContentURIString, *event.FileInfo, error) {
-	peerType, chatID, _, err := ids.ParsePortalID(portal.ID)
-	if err != nil {
-		return "", nil, err
-	}
+// DirectDownloadURL returns the direct download URL for the media of a message in the given chat.
+// The chat is where the message is, which isn't always the portal's chat: comments are mirrored
+// into the channel room from its discussion group.
+func (t *ReadyTransferer) DirectDownloadURL(ctx context.Context, br *bridgev2.Bridge, loggedInUserID int64, peerType ids.PeerType, chatID int64, msgID int, thumbnail bool, telegramMediaID int64) (id.ContentURIString, *event.FileInfo, error) {
 	mediaID, err := ids.DirectMediaInfo{
 		PeerType:  peerType,
 		PeerID:    chatID,
@@ -576,7 +596,7 @@ func (t *ReadyTransferer) DirectDownloadURL(ctx context.Context, loggedInUserID 
 	if err != nil {
 		return "", nil, err
 	}
-	mxc, err := portal.Bridge.Matrix.GenerateContentURI(ctx, mediaID)
+	mxc, err := br.Matrix.GenerateContentURI(ctx, mediaID)
 	if t.inner.fileInfo.MimeType == "" {
 		t.inner.fileInfo.MimeType = "application/octet-stream"
 	}

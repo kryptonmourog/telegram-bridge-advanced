@@ -68,7 +68,7 @@ func (tc *TelegramClient) selfLeaveChat(ctx context.Context, portalKey networkid
 			return err
 		}
 		for _, topicID := range topics {
-			res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatDelete{
+			res := tc.queueRemoteEvent(&simplevent.ChatDelete{
 				EventMeta: simplevent.EventMeta{
 					Type:      bridgev2.RemoteEventChatDelete,
 					PortalKey: tc.makePortalKeyFromID(peerType, id, topicID),
@@ -84,7 +84,7 @@ func (tc *TelegramClient) selfLeaveChat(ctx context.Context, portalKey networkid
 			}
 		}
 	}
-	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatDelete{
+	res := tc.queueRemoteEvent(&simplevent.ChatDelete{
 		EventMeta: simplevent.EventMeta{
 			Type:      bridgev2.RemoteEventChatDelete,
 			PortalKey: portalKey,
@@ -100,7 +100,7 @@ func (tc *TelegramClient) selfLeaveChat(ctx context.Context, portalKey networkid
 	}
 	if peerType == ids.PeerTypeChannel {
 		// This is a no-op if there's no space portal
-		res = tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatDelete{
+		res = tc.queueRemoteEvent(&simplevent.ChatDelete{
 			EventMeta: simplevent.EventMeta{
 				Type:      bridgev2.RemoteEventChatDelete,
 				PortalKey: tc.makePortalKeyFromID(peerType, id, ids.TopicIDSpaceRoom),
@@ -174,7 +174,7 @@ func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, up
 	if err != nil {
 		return err
 	}
-	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatResync{
+	res := tc.queueRemoteEvent(&simplevent.ChatResync{
 		EventMeta: simplevent.EventMeta{
 			Type:         bridgev2.RemoteEventChatResync,
 			PortalKey:    portalKey,
@@ -202,6 +202,7 @@ func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, up
 			return chatInfo, nil
 		},
 	})
+	tc.folderSpaces.afterPossibleCreate(ctx, portalKey)
 	if err = resultToError(res); err != nil || channel == nil || !channel.Forum {
 		return err
 	}
@@ -214,7 +215,7 @@ func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, up
 		return err
 	}
 	for _, topicID := range topics {
-		res = tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
+		res = tc.queueRemoteEvent(&simplevent.ChatInfoChange{
 			EventMeta: simplevent.EventMeta{
 				Type:      bridgev2.RemoteEventChatInfoChange,
 				PortalKey: tc.makePortalKeyFromID(ids.PeerTypeChannel, update.ChannelID, topicID),
@@ -264,7 +265,7 @@ func (tc *TelegramClient) onViewLimitedMediaRead(ctx context.Context, update *tg
 			}
 			portalKey = msg.Room
 		}
-		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.EventMeta{
+		res := tc.queueRemoteEvent(&simplevent.EventMeta{
 			Type:      bridgev2.RemoteEventUnknown,
 			PortalKey: portalKey,
 			PreHandleFunc: func(ctx context.Context, portal *bridgev2.Portal) {
@@ -326,8 +327,28 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 
 		topicID := tc.getTopicID(ctx, msg.PeerID, msg.ReplyTo)
 		portalKey := tc.makePortalKeyFromPeer(msg.PeerID, topicID)
+		if _, isChannel := msg.PeerID.(*tg.PeerChannel); isChannel && topicID == 0 {
+			// Comments are mirrored into the channel room regardless of how the group is bridged.
+			go tc.handleGroupMessageForComments(context.WithoutCancel(ctx), msg)
+		}
+		if tc.folderSpaces.skipArchivedPeer(msg.PeerID) {
+			log.Debug().Int("message_id", msg.ID).Msg("Ignoring message in archived chat, the archive isn't bridged")
+			return nil
+		}
+		if tc.createRoomWithBackfill(ctx, portalKey, msg) {
+			log.Debug().Int("message_id", msg.ID).Msg("Creating room with backfill for new message")
+			return nil
+		}
+		if tc.chunkedBackfill.hold(portalKey, func() {
+			if err := tc.onUpdateNewMessage(context.WithoutCancel(ctx), entities, update); err != nil {
+				log.Err(err).Msg("Failed to handle message held during backfill")
+			}
+		}) {
+			log.Debug().Int("message_id", msg.ID).Msg("Holding new message until the backfill of the room is done")
+			return nil
+		}
 		msgID := ids.GetMessageIDFromMessage(msg)
-		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Message[*tg.Message]{
+		res := tc.queueRemoteEvent(&simplevent.Message[*tg.Message]{
 			EventMeta: simplevent.EventMeta{
 				Type: bridgev2.RemoteEventMessage,
 				LogContext: func(c zerolog.Context) zerolog.Context {
@@ -343,6 +364,12 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 				CreatePortal: true,
 				Timestamp:    time.Unix(int64(msg.Date), 0),
 				StreamOrder:  int64(msg.GetID()),
+				PostHandleFunc: func(ctx context.Context, portal *bridgev2.Portal) {
+					tc.syncButtonReactions(ctx, portal, msgID)
+					if msg.Out {
+						tc.markOwnMessageRead(ctx, portal, msgID)
+					}
+				},
 			},
 			ID:                 msgID,
 			Data:               msg,
@@ -350,6 +377,7 @@ func (tc *TelegramClient) onUpdateNewMessage(ctx context.Context, entities tg.En
 		})
 		tc.recentMessageRooms.Push(msgID, portalKey)
 		tc.trackPendingWebPage(msg)
+		tc.folderSpaces.afterPossibleCreate(ctx, portalKey)
 
 		if err := resultToError(res); err != nil {
 			return err
@@ -419,7 +447,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 	}
 	switch action := msg.Action.(type) {
 	case *tg.MessageActionChatEditTitle:
-		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
+		res := tc.queueRemoteEvent(&simplevent.ChatInfoChange{
 			EventMeta:      eventMeta.WithType(bridgev2.RemoteEventChatInfoChange),
 			ChatInfoChange: &bridgev2.ChatInfoChange{ChatInfo: &bridgev2.ChatInfo{Name: &action.Title}},
 		})
@@ -427,7 +455,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 	case *tg.MessageActionChatEditPhoto:
 		switch peer := msg.PeerID.(type) {
 		case *tg.PeerChat:
-			res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
+			res := tc.queueRemoteEvent(&simplevent.ChatInfoChange{
 				EventMeta: eventMeta.WithType(bridgev2.RemoteEventChatInfoChange),
 				ChatInfoChange: &bridgev2.ChatInfoChange{ChatInfo: &bridgev2.ChatInfo{
 					Avatar: tc.avatarFromPhoto(ctx, ids.PeerTypeChat, peer.ChatID, action.Photo),
@@ -435,7 +463,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 			})
 			return resultToError(res)
 		case *tg.PeerChannel:
-			res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
+			res := tc.queueRemoteEvent(&simplevent.ChatInfoChange{
 				EventMeta: eventMeta.WithType(bridgev2.RemoteEventChatInfoChange),
 				ChatInfoChange: &bridgev2.ChatInfoChange{ChatInfo: &bridgev2.ChatInfo{
 					Avatar: tc.avatarFromPhoto(ctx, ids.PeerTypeChannel, peer.ChannelID, action.Photo),
@@ -446,7 +474,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 			return nil
 		}
 	case *tg.MessageActionChatDeletePhoto:
-		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
+		res := tc.queueRemoteEvent(&simplevent.ChatInfoChange{
 			EventMeta:      eventMeta.WithType(bridgev2.RemoteEventChatInfoChange),
 			ChatInfoChange: &bridgev2.ChatInfoChange{ChatInfo: &bridgev2.ChatInfo{Avatar: &bridgev2.Avatar{Remove: true}}},
 		})
@@ -459,7 +487,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 		if action.CommunityID != 0 {
 			newParentID = ids.MakePortalID(ids.PeerTypeChannel, action.CommunityID)
 		}
-		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
+		res := tc.queueRemoteEvent(&simplevent.ChatInfoChange{
 			EventMeta: eventMeta.WithType(bridgev2.RemoteEventChatInfoChange),
 			ChatInfoChange: &bridgev2.ChatInfoChange{ChatInfo: &bridgev2.ChatInfo{
 				ParentID: &newParentID,
@@ -476,13 +504,13 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 				Membership:  event.MembershipJoin,
 			})
 		}
-		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
+		res := tc.queueRemoteEvent(&simplevent.ChatInfoChange{
 			EventMeta:      eventMeta.WithType(bridgev2.RemoteEventChatInfoChange),
 			ChatInfoChange: &bridgev2.ChatInfoChange{MemberChanges: memberChanges},
 		})
 		return resultToError(res)
 	case *tg.MessageActionChatJoinedByLink, *tg.MessageActionChatJoinedByRequest, *tg.MessageActionChatJoinedViaCommunity:
-		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
+		res := tc.queueRemoteEvent(&simplevent.ChatInfoChange{
 			EventMeta: eventMeta.WithType(bridgev2.RemoteEventChatInfoChange),
 			ChatInfoChange: &bridgev2.ChatInfoChange{
 				MemberChanges: &bridgev2.ChatMemberList{
@@ -498,7 +526,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 		if action.UserID == tc.telegramUserID {
 			return tc.selfLeaveChat(ctx, eventMeta.PortalKey, fmt.Errorf("delete user event for chat"))
 		}
-		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
+		res := tc.queueRemoteEvent(&simplevent.ChatInfoChange{
 			EventMeta: eventMeta.WithType(bridgev2.RemoteEventChatInfoChange),
 			ChatInfoChange: &bridgev2.ChatInfoChange{
 				MemberChanges: &bridgev2.ChatMemberList{
@@ -512,7 +540,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 		})
 		return resultToError(res)
 	case *tg.MessageActionChatCreate:
-		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Message[any]{
+		res := tc.queueRemoteEvent(&simplevent.Message[any]{
 			EventMeta: eventMeta.WithType(bridgev2.RemoteEventMessage).WithCreatePortal(true),
 			ID:        ids.GetMessageIDFromMessage(msg),
 			ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data any) (*bridgev2.ConvertedMessage, error) {
@@ -521,7 +549,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 						Type: event.EventMessage,
 						Content: &event.MessageEventContent{
 							MsgType: event.MsgNotice,
-							Body:    "Created the group",
+							Body:    tc.tl("Created the group"),
 						},
 					}},
 				}, nil
@@ -530,7 +558,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 		return resultToError(res)
 
 	case *tg.MessageActionChannelCreate:
-		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatResync{
+		res := tc.queueRemoteEvent(&simplevent.ChatResync{
 			EventMeta: eventMeta.
 				WithType(bridgev2.RemoteEventChatResync).
 				WithCreatePortal(true),
@@ -539,7 +567,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 		if err := resultToError(res); err != nil {
 			return err
 		}
-		res = tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Message[any]{
+		res = tc.queueRemoteEvent(&simplevent.Message[any]{
 			EventMeta: eventMeta.WithType(bridgev2.RemoteEventMessage),
 			ID:        ids.GetMessageIDFromMessage(msg),
 			ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data any) (*bridgev2.ConvertedMessage, error) {
@@ -547,7 +575,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 					Parts: []*bridgev2.ConvertedMessagePart{
 						{
 							Type:    event.EventMessage,
-							Content: &event.MessageEventContent{MsgType: event.MsgNotice, Body: "Created the group"},
+							Content: &event.MessageEventContent{MsgType: event.MsgNotice, Body: tc.tl("Created the group")},
 						},
 					},
 				}, nil
@@ -559,12 +587,151 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 			Type:  event.DisappearingTypeAfterSend,
 			Timer: time.Duration(action.Period) * time.Second,
 		}.Normalize()
-		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
+		res := tc.queueRemoteEvent(&simplevent.ChatInfoChange{
 			EventMeta: eventMeta.WithType(bridgev2.RemoteEventChatInfoChange),
 			ChatInfoChange: &bridgev2.ChatInfoChange{
 				ChatInfo: &bridgev2.ChatInfo{
 					Disappear: &setting,
 				},
+			},
+		})
+		return resultToError(res)
+	case *tg.MessageActionPhoneCall:
+		var body strings.Builder
+		if action.Video {
+			body.WriteString("Video call ")
+		} else {
+			body.WriteString("Call ")
+		}
+		switch action.Reason.TypeID() {
+		case tg.PhoneCallDiscardReasonMissedTypeID:
+			body.WriteString("missed")
+		case tg.PhoneCallDiscardReasonDisconnectTypeID:
+			body.WriteString("disconnected")
+		case tg.PhoneCallDiscardReasonHangupTypeID:
+			body.WriteString("ended")
+		case tg.PhoneCallDiscardReasonBusyTypeID:
+			body.WriteString("rejected")
+		default:
+			log.Warn().Stringer("end_reason", action.Reason).Msg("Unknown call end reason")
+			return nil
+		}
+		translated := tc.tl(body.String())
+		body.Reset()
+		body.WriteString(translated)
+
+		if action.Duration > 0 {
+			body.WriteString(" (")
+			body.WriteString(tc.formatDuration(time.Duration(action.Duration) * time.Second))
+			body.WriteString(")")
+		}
+
+		res := tc.queueRemoteEvent(&simplevent.Message[any]{
+			EventMeta: eventMeta.WithType(bridgev2.RemoteEventMessage),
+			ID:        ids.GetMessageIDFromMessage(msg),
+			ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data any) (*bridgev2.ConvertedMessage, error) {
+				return &bridgev2.ConvertedMessage{
+					Parts: []*bridgev2.ConvertedMessagePart{
+						{
+							Type:    event.EventMessage,
+							Content: &event.MessageEventContent{MsgType: event.MsgNotice, Body: body.String()},
+						},
+					},
+				}, nil
+			},
+		})
+		return resultToError(res)
+	case *tg.MessageActionGroupCall:
+		var body string
+		if action.Duration == 0 {
+			body = tc.tl("Started a video chat")
+		} else {
+			body = fmt.Sprintf(tc.tl("Ended the video chat (%s)"), tc.formatDuration(time.Duration(action.Duration)*time.Second))
+		}
+
+		res := tc.queueRemoteEvent(&simplevent.Message[any]{
+			EventMeta: eventMeta.WithType(bridgev2.RemoteEventMessage),
+			ID:        ids.GetMessageIDFromMessage(msg),
+			ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data any) (*bridgev2.ConvertedMessage, error) {
+				return &bridgev2.ConvertedMessage{
+					Parts: []*bridgev2.ConvertedMessagePart{{
+						Type: event.EventMessage,
+						Content: &event.MessageEventContent{
+							MsgType: event.MsgNotice,
+							Body:    body,
+							BeeperActionMessage: &event.BeeperActionMessage{
+								Type:     event.BeeperActionMessageCall,
+								CallType: event.BeeperActionMessageCallTypeVideo,
+							},
+						},
+					}},
+				}, nil
+			},
+		})
+		return resultToError(res)
+	case *tg.MessageActionInviteToGroupCall:
+		var body, html strings.Builder
+		var mentions event.Mentions
+		body.WriteString("Invited ")
+		html.WriteString("Invited ")
+		for i, userID := range action.Users {
+			if i > 0 {
+				body.WriteString(", ")
+			}
+
+			if ghost, err := tc.main.Bridge.GetGhostByID(ctx, ids.MakeUserID(userID)); err != nil {
+				return err
+			} else {
+				var name string
+				if username, err := tc.main.Store.Username.Get(ctx, ids.PeerTypeUser, userID); err != nil {
+					name = "@" + username
+				} else {
+					name = ghost.Name
+				}
+
+				mentions.UserIDs = append(mentions.UserIDs, ghost.Intent.GetMXID())
+				body.WriteString(name)
+				html.WriteString(fmt.Sprintf(`<a href="%s">@%s</a>`, ghost.Intent.GetMXID().URI().MatrixToURL(), name))
+			}
+		}
+		body.WriteString(" to the video chat")
+		html.WriteString(" to the video chat")
+		res := tc.queueRemoteEvent(&simplevent.Message[any]{
+			EventMeta: eventMeta.WithType(bridgev2.RemoteEventMessage),
+			ID:        ids.GetMessageIDFromMessage(msg),
+			ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data any) (*bridgev2.ConvertedMessage, error) {
+				return &bridgev2.ConvertedMessage{
+					Parts: []*bridgev2.ConvertedMessagePart{{
+						Type: event.EventMessage,
+						Content: &event.MessageEventContent{
+							MsgType:       event.MsgNotice,
+							Body:          body.String(),
+							Format:        event.FormatHTML,
+							FormattedBody: html.String(),
+							Mentions:      &mentions,
+						},
+					}},
+				}, nil
+			},
+		})
+		return resultToError(res)
+	case *tg.MessageActionGroupCallScheduled:
+		start := time.Unix(int64(action.ScheduleDate), 0)
+		res := tc.queueRemoteEvent(&simplevent.Message[any]{
+			EventMeta: eventMeta.
+				WithType(bridgev2.RemoteEventMessage).
+				WithSender(bridgev2.EventSender{}), // Telegram shows it as not coming from a specific user
+			ID: ids.GetMessageIDFromMessage(msg),
+			ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data any) (*bridgev2.ConvertedMessage, error) {
+				return &bridgev2.ConvertedMessage{
+					Parts: []*bridgev2.ConvertedMessagePart{{
+						Type: event.EventMessage,
+						Content: &event.MessageEventContent{
+							MsgType: event.MsgNotice,
+							Body:    fmt.Sprintf(tc.tl("Video chat scheduled for %s"), tc.formatDateTime(start)),
+						},
+					}},
+				}, nil
 			},
 		})
 		return resultToError(res)
@@ -596,7 +763,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 				eventMeta = eventMeta.WithSender(senderOverride)
 			}
 		}
-		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Message[any]{
+		res := tc.queueRemoteEvent(&simplevent.Message[any]{
 			EventMeta: eventMeta.
 				WithType(bridgev2.RemoteEventMessage),
 			ID: ids.GetMessageIDFromMessage(msg),
@@ -606,7 +773,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 						Type: event.EventMessage,
 						Content: &event.MessageEventContent{
 							MsgType: event.MsgNotice,
-							Body:    "Upgraded this group to a supergroup",
+							Body:    tc.tl("Upgraded this group to a supergroup"),
 
 							BeeperActionMessage: &event.BeeperActionMessage{
 								Type: "telegram_supergroup_upgrade",
@@ -625,7 +792,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 			if err != nil {
 				return fmt.Errorf("failed to store new topic: %w", err)
 			}
-			res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatResync{
+			res := tc.queueRemoteEvent(&simplevent.ChatResync{
 				EventMeta: eventMeta.
 					WithPortalKey(tc.makePortalKeyFromPeer(msg.PeerID, msg.ID)).
 					WithType(bridgev2.RemoteEventChatResync).
@@ -644,7 +811,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 		if header, ok := msg.ReplyTo.(*tg.MessageReplyHeader); ok && header.ReplyToMsgID != 0 {
 			replyTo = &networkid.MessageOptionalPartID{MessageID: ids.MakeMessageID(msg.PeerID, header.ReplyToMsgID)}
 		}
-		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Message[any]{
+		res := tc.queueRemoteEvent(&simplevent.Message[any]{
 			EventMeta: eventMeta.WithType(bridgev2.RemoteEventMessage),
 			ID:        ids.GetMessageIDFromMessage(msg),
 			ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data any) (*bridgev2.ConvertedMessage, error) {
@@ -660,7 +827,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 		return resultToError(res)
 	case *tg.MessageActionTopicEdit:
 		// TODO specific changes?
-		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatResync{
+		res := tc.queueRemoteEvent(&simplevent.ChatResync{
 			EventMeta: eventMeta.
 				WithType(bridgev2.RemoteEventChatResync).
 				WithCreatePortal(true),
@@ -673,7 +840,7 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 }
 
 func (tc *TelegramClient) handleServiceMessageWithConverter(eventMeta simplevent.EventMeta, msg *tg.MessageService) error {
-	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Message[*tg.MessageService]{
+	res := tc.queueRemoteEvent(&simplevent.Message[*tg.MessageService]{
 		EventMeta:          eventMeta.WithType(bridgev2.RemoteEventMessage),
 		ID:                 ids.GetMessageIDFromMessage(msg),
 		Data:               msg,
@@ -878,6 +1045,9 @@ func (tc *TelegramClient) onDeleteMessages(ctx context.Context, channelID int64,
 	}
 
 	start := time.Now()
+	if channelID != 0 {
+		go tc.mirrorCommentDeletes(context.WithoutCancel(ctx), channelID, messages)
+	}
 	for _, messageID := range messages {
 		wrappedMessageID := ids.MakeMessageID(channelID, messageID)
 		var portalKey networkid.PortalKey
@@ -897,7 +1067,7 @@ func (tc *TelegramClient) onDeleteMessages(ctx context.Context, channelID int64,
 				Msg("Ignoring delete of unknown message")
 			continue
 		}
-		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.MessageRemove{
+		res := tc.queueRemoteEvent(&simplevent.MessageRemove{
 			EventMeta: simplevent.EventMeta{
 				Type:      bridgev2.RemoteEventMessageRemove,
 				PortalKey: portalKey,
@@ -937,6 +1107,7 @@ func (tc *TelegramClient) updateGhost(ctx context.Context, userID int64, user *t
 }
 
 func (tc *TelegramClient) updateChannel(ctx context.Context, channel *tg.Channel) (*bridgev2.UserInfo, error) {
+	tc.main.setChannelKind(ctx, channel.ID, channel.Broadcast)
 	// TODO resync portal metadata?
 	userInfo, err := tc.wrapChannelGhostInfo(ctx, channel)
 	if err != nil {
@@ -1090,8 +1261,15 @@ func (tc *TelegramClient) onUpdate(ctx context.Context, e tg.Entities, upd tg.Up
 		return tc.onMessageEdit(ctx, update)
 	case *tg.UpdateEditChannelMessage:
 		return tc.onMessageEdit(ctx, update)
+	case *tg.UpdateEditForumTopic:
+		return tc.onEditForumTopic(update)
+	case *tg.UpdateMessageWidgetData:
+		// The updates manager accounts for pts before dispatch. The placeholder stays the same.
+		return nil
 	case *tg.UpdateMessageReactions:
 		return tc.onMessageReactions(ctx, update)
+	case *tg.UpdateMessagePoll:
+		return tc.onMessagePoll(ctx, update)
 	case *tg.UpdateBotMessageReaction:
 		return tc.onBotMessageReaction(ctx, update)
 	case *tg.UpdateUserTyping:
@@ -1116,6 +1294,11 @@ func (tc *TelegramClient) onUpdate(ctx context.Context, e tg.Entities, upd tg.Up
 		return tc.onNotifySettings(ctx, e, update)
 	case *tg.UpdatePinnedDialogs:
 		return tc.onPinnedDialogs(ctx, e, update)
+	case *tg.UpdateDialogFilter, *tg.UpdateDialogFilters, *tg.UpdateDialogFilterOrder:
+		tc.folderSpaces.foldersChanged()
+		return nil
+	case *tg.UpdateFolderPeers:
+		return tc.onFolderPeers(ctx, update)
 	case *tg.UpdateChatDefaultBannedRights:
 		return tc.onChatDefaultBannedRights(ctx, e, update)
 	case *tg.UpdatePeerBlocked:
@@ -1196,7 +1379,7 @@ func (tc *TelegramClient) onBotMessageReaction(ctx context.Context, update *tg.U
 		})
 	}
 
-	return resultToError(tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ReactionSync{
+	return resultToError(tc.queueRemoteEvent(&simplevent.ReactionSync{
 		EventMeta: simplevent.EventMeta{
 			Type: bridgev2.RemoteEventReactionSync,
 			LogContext: func(c zerolog.Context) zerolog.Context {
@@ -1238,6 +1421,11 @@ func (tc *TelegramClient) onMessageEdit(ctx context.Context, update IGetMessage)
 	}
 	tc.trackPendingWebPage(msg)
 
+	if poll, ok := msg.Media.(*tg.MessageMediaPoll); ok {
+		// Edits of polls carry new results, the poll itself can't be edited.
+		tc.handlePollResults(ctx, poll.Poll.ID, &poll.Poll, poll.Results)
+		return nil
+	}
 	topicID := tc.getTopicID(ctx, msg.PeerID, msg.ReplyTo)
 	// Channels don't use edits to signal reactions, and when sending the first reaction they send a no-op edit
 	// with an empty reactions list, which would confuse the handle method. Therefore, just don't sync reactions
@@ -1252,6 +1440,9 @@ func (tc *TelegramClient) onMessageEdit(ctx context.Context, update IGetMessage)
 }
 
 func (tc *TelegramClient) queueMessageEdit(ctx context.Context, msg *tg.Message, topicID int, timestamp time.Time) error {
+	if _, isChannel := msg.PeerID.(*tg.PeerChannel); isChannel && topicID == 0 {
+		go tc.mirrorCommentEdit(context.WithoutCancel(ctx), msg)
+	}
 	portalKey := tc.makePortalKeyFromPeer(msg.PeerID, topicID)
 	portal, err := tc.main.Bridge.GetPortalByKey(ctx, portalKey)
 	if err != nil {
@@ -1270,7 +1461,7 @@ func (tc *TelegramClient) queueMessageEdit(ctx context.Context, msg *tg.Message,
 		// TODO detect takeout being rejected too
 	}
 
-	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Message[*tg.Message]{
+	res := tc.queueRemoteEvent(&simplevent.Message[*tg.Message]{
 		EventMeta: simplevent.EventMeta{
 			Type: bridgev2.RemoteEventEdit,
 			LogContext: func(c zerolog.Context) zerolog.Context {
@@ -1282,6 +1473,9 @@ func (tc *TelegramClient) queueMessageEdit(ctx context.Context, msg *tg.Message,
 			Sender:    sender,
 			PortalKey: portalKey,
 			Timestamp: timestamp,
+			PostHandleFunc: func(ctx context.Context, portal *bridgev2.Portal) {
+				tc.syncButtonReactions(ctx, portal, ids.GetMessageIDFromMessage(msg))
+			},
 		},
 		ID:            ids.GetMessageIDFromMessage(msg),
 		TargetMessage: ids.GetMessageIDFromMessage(msg),
@@ -1305,6 +1499,8 @@ func (tc *TelegramClient) queueMessageEdit(ctx context.Context, msg *tg.Message,
 				}
 			}
 
+			// the reactions under the message stay through edits, syncButtonReactions adjusts them
+			convertedPart.DBMetadata.(*MessageMetadata).ButtonReactions = existingPart.Metadata.(*MessageMetadata).ButtonReactions
 			if bytes.Equal(existingPart.Metadata.(*MessageMetadata).ContentHash, convertedPart.DBMetadata.(*MessageMetadata).ContentHash) {
 				return nil, fmt.Errorf("%w (content hash didn't change)", bridgev2.ErrIgnoringRemoteEvent)
 			}
@@ -1388,7 +1584,7 @@ func (tc *TelegramClient) handleTyping(ctx context.Context, portal networkid.Por
 	default:
 		timeout = 0
 	}
-	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Typing{
+	res := tc.queueRemoteEvent(&simplevent.Typing{
 		EventMeta: simplevent.EventMeta{
 			Type:      bridgev2.RemoteEventTyping,
 			PortalKey: portal,
@@ -1410,7 +1606,7 @@ func (tc *TelegramClient) updateReadReceipt(ctx context.Context, e tg.Entities, 
 		// (they only say "someone read the message" and not who)
 		return nil
 	}
-	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Receipt{
+	res := tc.queueRemoteEvent(&simplevent.Receipt{
 		EventMeta: simplevent.EventMeta{
 			Type:      bridgev2.RemoteEventReadReceipt,
 			PortalKey: tc.makePortalKeyFromPeer(update.Peer, 0),
@@ -1447,7 +1643,7 @@ func (tc *TelegramClient) onReadChannelDiscussionInbox(ctx context.Context, upda
 }
 
 func (tc *TelegramClient) onOwnReadReceipt(portalKey networkid.PortalKey, maxID int) error {
-	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Receipt{
+	res := tc.queueRemoteEvent(&simplevent.Receipt{
 		EventMeta: simplevent.EventMeta{
 			Type:      bridgev2.RemoteEventReadReceipt,
 			PortalKey: portalKey,
@@ -1623,7 +1819,7 @@ func (tc *TelegramClient) transferEmojisToMatrix(ctx context.Context, customEmoj
 		return
 	}
 
-	if tc.main.useDirectMedia {
+	if tc.main.shouldUseDirectMediaForGlobalMedia() {
 		for _, emojiID := range customEmojiIDs {
 			mediaID, err := ids.DirectMediaInfo{
 				PeerType: ids.FakePeerTypeEmoji,
@@ -1678,53 +1874,36 @@ func (tc *TelegramClient) transferEmojisToMatrix(ctx context.Context, customEmoj
 }
 
 func (tc *TelegramClient) onNotifySettings(ctx context.Context, e tg.Entities, update *tg.UpdateNotifySettings) error {
+	var portalKey networkid.PortalKey
 	switch typedPeer := update.Peer.(type) {
 	case *tg.NotifyPeer:
-		portalKey := tc.makePortalKeyFromPeer(typedPeer.Peer, 0)
-		var broadcast bool
-		if peerChannel, isChannel := typedPeer.Peer.(*tg.PeerChannel); isChannel {
-			if channel, ok := e.Channels[peerChannel.ChannelID]; ok {
-				broadcast = channel.Broadcast
-			} else if portal, err := tc.main.Bridge.GetExistingPortalByKey(ctx, portalKey); err != nil {
-				return err
-			} else if portal != nil {
-				broadcast = !portal.Metadata.(*PortalMetadata).IsSuperGroup && !portal.Metadata.(*PortalMetadata).IsCommunity
-			}
-		}
-		return tc.queueMutedUntil(portalKey, tc.getMutedUntil(ctx, notifyScopeForPeer(typedPeer.Peer, broadcast), update.NotifySettings, nil))
+		portalKey = tc.makePortalKeyFromPeer(typedPeer.Peer, 0)
 	case *tg.NotifyForumTopic:
-		peerChannel, ok := typedPeer.Peer.(*tg.PeerChannel)
-		if !ok {
-			return nil
-		}
-		mutedUntil := tc.getMutedUntil(ctx, &tg.InputNotifyChats{}, update.NotifySettings, tc.getForumMutedUntil(ctx, peerChannel.ChannelID))
-		return tc.queueMutedUntil(tc.makePortalKeyFromPeer(typedPeer.Peer, typedPeer.TopMsgID), mutedUntil)
+		portalKey = tc.makePortalKeyFromPeer(typedPeer.Peer, typedPeer.TopMsgID)
 	case *tg.NotifyUsers:
-		tc.setNotifyDefaults(&tg.InputNotifyUsers{}, update.NotifySettings)
+		tc.onDefaultNotifySettings(ctx, notifyUsers, update.NotifySettings)
+		return nil
 	case *tg.NotifyChats:
-		tc.setNotifyDefaults(&tg.InputNotifyChats{}, update.NotifySettings)
+		tc.onDefaultNotifySettings(ctx, notifyChats, update.NotifySettings)
+		return nil
 	case *tg.NotifyBroadcasts:
-		tc.setNotifyDefaults(&tg.InputNotifyBroadcasts{}, update.NotifySettings)
+		tc.onDefaultNotifySettings(ctx, notifyBroadcasts, update.NotifySettings)
+		return nil
 	default:
 		zerolog.Ctx(ctx).Debug().
 			Type("peer_type", update.Peer).
 			Any("peer", update.Peer).
 			Msg("Ignoring unsupported notify settings peer type")
-	}
-	return nil
-}
-
-func (tc *TelegramClient) setNotifyDefaults(scope tg.InputNotifyPeerClass, settings tg.PeerNotifySettings) {
-	tc.notifyDefaultsLock.Lock()
-	tc.notifyDefaults[scope.TypeID()] = &settings
-	tc.notifyDefaultsLock.Unlock()
-}
-
-func (tc *TelegramClient) queueMutedUntil(portalKey networkid.PortalKey, mutedUntil *time.Time) error {
-	if mutedUntil == nil {
 		return nil
 	}
-	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
+
+	mutedUntil := tc.muteForPortalUpdate(ctx, portalKey, update.NotifySettings)
+	if mutedUntil == nil {
+		// The chat follows a default that isn't known yet.
+		return nil
+	}
+
+	res := tc.queueRemoteEvent(&simplevent.ChatInfoChange{
 		ChatInfoChange: &bridgev2.ChatInfoChange{
 			ChatInfo: &bridgev2.ChatInfo{
 				UserLocal: &bridgev2.UserLocalPortalInfo{
@@ -1768,7 +1947,7 @@ func (tc *TelegramClient) onPinnedDialogs(ctx context.Context, e tg.Entities, ms
 		delete(needsUnpinning, portalKey)
 		tc.metadata.PinnedDialogs = append(tc.metadata.PinnedDialogs, portalKey.ID)
 
-		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
+		res := tc.queueRemoteEvent(&simplevent.ChatInfoChange{
 			ChatInfoChange: &bridgev2.ChatInfoChange{
 				ChatInfo: &bridgev2.ChatInfo{
 					UserLocal: &bridgev2.UserLocalPortalInfo{
@@ -1793,7 +1972,7 @@ func (tc *TelegramClient) onPinnedDialogs(ctx context.Context, e tg.Entities, ms
 
 	var empty event.RoomTag
 	for portalKey := range needsUnpinning {
-		res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
+		res := tc.queueRemoteEvent(&simplevent.ChatInfoChange{
 			ChatInfoChange: &bridgev2.ChatInfoChange{
 				ChatInfo: &bridgev2.ChatInfo{
 					UserLocal: &bridgev2.UserLocalPortalInfo{
@@ -1821,7 +2000,7 @@ func (tc *TelegramClient) onPinnedDialogs(ctx context.Context, e tg.Entities, ms
 
 func (tc *TelegramClient) onChatDefaultBannedRights(ctx context.Context, entities tg.Entities, update *tg.UpdateChatDefaultBannedRights) error {
 	// TODO update all topic portals
-	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
+	res := tc.queueRemoteEvent(&simplevent.ChatInfoChange{
 		ChatInfoChange: &bridgev2.ChatInfoChange{
 			ChatInfo: &bridgev2.ChatInfo{
 				Members: &bridgev2.ChatMemberList{
@@ -1847,7 +2026,7 @@ func (tc *TelegramClient) onPeerBlocked(ctx context.Context, e tg.Entities, upda
 	if _, ok := update.PeerID.(*tg.PeerUser); !ok {
 		return nil
 	}
-	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.ChatInfoChange{
+	res := tc.queueRemoteEvent(&simplevent.ChatInfoChange{
 		EventMeta: simplevent.EventMeta{
 			Type:      bridgev2.RemoteEventChatInfoChange,
 			PortalKey: tc.makePortalKeyFromPeer(update.PeerID, 0),
@@ -1889,7 +2068,10 @@ func (tc *TelegramClient) onPhoneCall(ctx context.Context, e tg.Entities, update
 		callType = event.BeeperActionMessageCallTypeVoice
 		body.WriteString("call")
 	}
-	res := tc.main.Bridge.QueueRemoteEvent(tc.userLogin, &simplevent.Message[any]{
+	translated := tc.tl(body.String())
+	body.Reset()
+	body.WriteString(translated)
+	res := tc.queueRemoteEvent(&simplevent.Message[any]{
 		EventMeta: simplevent.EventMeta{
 			Type:         bridgev2.RemoteEventMessage,
 			PortalKey:    tc.makePortalKeyFromID(ids.PeerTypeUser, call.AdminID, 0),
@@ -1918,5 +2100,6 @@ func (tc *TelegramClient) onPhoneCall(ctx context.Context, e tg.Entities, update
 			}, nil
 		},
 	})
+	tc.folderSpaces.afterPossibleCreate(ctx, tc.makePortalKeyFromID(ids.PeerTypeUser, call.AdminID, 0))
 	return resultToError(res)
 }

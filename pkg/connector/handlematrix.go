@@ -24,6 +24,7 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
+	"html"
 	"image"
 	"image/jpeg"
 	_ "image/jpeg"
@@ -32,6 +33,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -47,7 +49,6 @@ import (
 	"go.mau.fi/webp"
 	"golang.org/x/exp/maps"
 	_ "golang.org/x/image/webp"
-	"golang.org/x/net/html"
 	"maunium.net/go/mautrix"
 	"maunium.net/go/mautrix/bridgev2"
 	"maunium.net/go/mautrix/bridgev2/database"
@@ -112,7 +113,7 @@ func (tc *TelegramClient) HandleMatrixViewingChat(ctx context.Context, msg *brid
 	// TODO sync topic parent space
 	meta := msg.Portal.Metadata.(*PortalMetadata)
 	if (topicID == 0 && !meta.FullSynced) || time.Since(meta.LastSync.Time) > 24*time.Hour {
-		tc.userLogin.QueueRemoteEvent(&simplevent.ChatResync{
+		tc.queueRemoteEvent(&simplevent.ChatResync{
 			EventMeta: simplevent.EventMeta{
 				Type:      bridgev2.RemoteEventChatResync,
 				PortalKey: msg.Portal.PortalKey,
@@ -134,7 +135,7 @@ func (tc *TelegramClient) HandleMatrixViewingChat(ctx context.Context, msg *brid
 }
 
 func (tc *TelegramClient) pollSponsoredMessage(ctx context.Context, portal *bridgev2.Portal) error {
-	if tc.metadata.IsBot {
+	if tc.metadata.IsBot || tc.adsMode() == AdsModeOff {
 		return nil
 	}
 	meta := portal.Metadata.(*PortalMetadata)
@@ -204,19 +205,25 @@ func (tc *TelegramClient) pollSponsoredMessage(ctx context.Context, portal *brid
 			"recommended":     msg.Recommended,
 		},
 	}
-	var fromStr string
-	if msg.SponsorInfo != "" {
-		fromStr = fmt.Sprintf(" from %s", html.EscapeString(msg.SponsorInfo))
+	lang := tc.folderSpaces.language()
+	formatSponsoredMessage(lang, &msg, content)
+	targetRoom := portal.MXID
+	inAdsRoom := tc.adsMode() == AdsModeRoom
+	if inAdsRoom {
+		if targetRoom, err = tc.ensureAdsRoom(ctx); err != nil {
+			return err
+		}
+		// Say which channel the ad belongs to.
+		content.Body = fmt.Sprintf("%s «%s»\n%s", adsRoomText(lang, "channel"), portal.Name, content.Body)
+		content.FormattedBody = fmt.Sprintf(`<p>%s «<a href="https://matrix.to/#/%s">%s</a>»</p>%s`,
+			html.EscapeString(adsRoomText(lang, "channel")), portal.MXID, html.EscapeString(portal.Name), content.FormattedBody)
 	}
-	prefix := "Ad"
-	if msg.Recommended {
-		prefix = "Recommended"
+	intent, err := tc.sponsoredMessageIntent(ctx, targetRoom)
+	if err != nil {
+		zerolog.Ctx(ctx).Warn().Err(err).Msg("Failed to prepare sponsored message ghost, sending as bridge bot")
+		intent = tc.main.Bridge.Bot
 	}
-	content.FormattedBody = fmt.Sprintf(
-		`<strong>%s: %s</strong><blockquote>%s</blockquote><p>Sponsored message%s - <a href="%s">%s</a></p>`,
-		prefix, html.EscapeString(msg.Title), content.FormattedBody, fromStr, msg.URL, msg.ButtonText,
-	)
-	sendResp, err := tc.main.Bridge.Bot.SendMessage(ctx, portal.MXID, event.EventMessage, &event.Content{
+	sendResp, err := intent.SendMessage(ctx, targetRoom, event.EventMessage, &event.Content{
 		Raw:    extra,
 		Parsed: content,
 	}, &bridgev2.MatrixSendExtra{Timestamp: time.Now()})
@@ -224,8 +231,12 @@ func (tc *TelegramClient) pollSponsoredMessage(ctx context.Context, portal *brid
 		return fmt.Errorf("failed to send sponsored message: %w", err)
 	}
 	oldSponsoredMessageMXID := meta.SponsoredMessageEventID
+	oldSponsoredMessageRoom := meta.SponsoredMessageRoomID
+	if oldSponsoredMessageRoom == "" {
+		oldSponsoredMessageRoom = portal.MXID
+	}
 	if oldSponsoredMessageMXID != "" {
-		_, err = tc.main.Bridge.Bot.SendMessage(ctx, portal.MXID, event.EventRedaction, &event.Content{
+		_, err = tc.main.Bridge.Bot.SendMessage(ctx, oldSponsoredMessageRoom, event.EventRedaction, &event.Content{
 			Parsed: &event.RedactionEventContent{
 				Reason:                "new sponsored message sent",
 				Redacts:               oldSponsoredMessageMXID,
@@ -237,6 +248,11 @@ func (tc *TelegramClient) pollSponsoredMessage(ctx context.Context, portal *brid
 		}
 	}
 	meta.SponsoredMessageEventID = sendResp.EventID
+	meta.SponsoredMessageRoomID = ""
+	if inAdsRoom {
+		meta.SponsoredMessageRoomID = targetRoom
+		tc.trackAdForView(sendResp.EventID, msg.RandomID)
+	}
 	zerolog.Ctx(ctx).Debug().
 		Stringer("event_id", sendResp.EventID).
 		Str("random_id", base64.StdEncoding.EncodeToString(msg.RandomID)).
@@ -260,6 +276,9 @@ func (tc *TelegramClient) transferMediaToTelegram(ctx context.Context, content *
 		}
 	}
 	filename := content.GetFileName()
+	if content.MsgType == event.MsgAudio && content.MSC3245Voice != nil && filepath.Ext(filename) == "" {
+		filename += exmime.ExtensionFromMimetype(info.MimeType)
+	}
 	err := tc.main.Bridge.Bot.DownloadMediaToFile(ctx, content.URL, content.File, false, func(f *os.File) (err error) {
 		uploadFilename := f.Name()
 		if sticker && (info.MimeType == "image/png" || info.MimeType == "image/jpeg") {
@@ -538,6 +557,13 @@ func (tc *TelegramClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2
 	if err != nil {
 		return nil, err
 	}
+	// A reply in a comment thread is a comment, even if the post has buttons.
+	if sent, err := tc.maybeSendComment(ctx, msg); sent {
+		return nil, err
+	}
+	if pressed, err := tc.maybePressButtonByReply(ctx, msg); pressed {
+		return nil, err
+	}
 
 	peer, topicID, err := tc.inputPeerForPortalID(ctx, msg.Portal.ID)
 	if err != nil {
@@ -605,7 +631,7 @@ func (tc *TelegramClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2
 			if viewLimitedTTL > 0 {
 				media.(interface{ SetTTLSeconds(int) }).SetTTLSeconds(viewLimitedTTL)
 			}
-			mediaReq := &tg.MessagesSendMediaRequest{
+			req := &tg.MessagesSendMediaRequest{
 				Peer:     peer,
 				Message:  message,
 				Entities: entities,
@@ -613,14 +639,16 @@ func (tc *TelegramClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2
 				ReplyTo:  replyTo,
 				RandomID: randomID,
 			}
-			updates, err = tc.client.API().MessagesSendMedia(ctx, mediaReq)
-			if tgerr.Is(err, tg.ErrImageProcessFailed) && !forceDocument && viewLimitedTTL == 0 && msg.Content.MsgType == event.MsgImage {
-				zerolog.Ctx(ctx).Warn().Err(err).Msg("Telegram failed to process image, retrying as file")
-				mediaReq.Media, err = tc.transferMediaToTelegram(ctx, msg.Content, false, false, true)
-				if err != nil {
-					return nil, err
+			updates, err = tc.client.API().MessagesSendMedia(ctx, req)
+			if photo, ok := media.(*tg.InputMediaUploadedPhoto); ok && viewLimitedTTL == 0 && tg.IsImageProcessFailed(err) {
+				req.Media = &tg.InputMediaUploadedDocument{
+					File:     photo.File,
+					MimeType: cmp.Or(msg.Content.GetInfo().MimeType, "application/octet-stream"),
+					Attributes: []tg.DocumentAttributeClass{
+						&tg.DocumentAttributeFilename{FileName: msg.Content.GetFileName()},
+					},
 				}
-				updates, err = tc.client.API().MessagesSendMedia(ctx, mediaReq)
+				updates, err = tc.client.API().MessagesSendMedia(ctx, req)
 			}
 		case event.MsgLocation:
 			var uri GeoURI
@@ -649,6 +677,13 @@ func (tc *TelegramClient) HandleMatrixMessage(ctx context.Context, msg *bridgev2
 	}
 	if err != nil {
 		log.Err(err).Msg("failed to send message to Telegram")
+		if _, isChannel := tc.isBroadcastPortal(msg.Portal); isChannel && (tg.IsChatAdminRequired(err) || tg.IsChatWriteForbidden(err)) {
+			return nil, bridgev2.WrapErrorInStatus(err).
+				WithErrorReason(event.MessageStatusNoPermission).
+				WithMessage(tc.tl("Only admins can post in this channel. To comment on a post, reply to it or in its thread.")).
+				WithIsCertain(true).
+				WithSendNotice(true)
+		}
 		return nil, tc.humaniseSendError(err)
 	}
 	resp, _, err = tc.makeSendResponse(ctx, msg.Portal, updates, randomID, msg.Content.Body, contentURI)
@@ -959,10 +994,11 @@ func (tc *TelegramClient) HandleMatrixEdit(ctx context.Context, msg *bridgev2.Ma
 func (tc *TelegramClient) HandleMatrixMessageRemove(ctx context.Context, msg *bridgev2.MatrixMessageRemove) error {
 	if msg.Portal.RoomType == database.RoomTypeSpace {
 		return errSpacePortal
+	} else if part := msg.TargetMessage.PartID; part == pollResultsPartID || strings.HasPrefix(string(part), pollVotePartPrefix) {
+		// Removing a poll vote or the results notice in Matrix must not delete the poll.
+		return nil
 	} else if dbMsg, err := tc.main.Bridge.DB.Message.GetPartByMXID(ctx, msg.TargetMessage.MXID); err != nil {
 		return err
-	} else if strings.HasPrefix(string(dbMsg.PartID), pollVotePartPrefix) {
-		return fmt.Errorf("%w: poll votes can't be deleted", bridgev2.ErrUnsupportedMessageType)
 	} else if _, messageID, err := ids.ParseMessageID(dbMsg.ID); err != nil {
 		return err
 	} else if err := tc.clientInitialized.Wait(ctx); err != nil {
@@ -997,6 +1033,9 @@ func (tc *TelegramClient) PreHandleMatrixReaction(ctx context.Context, msg *brid
 		Str("key", msg.Content.RelatesTo.Key).
 		Logger()
 	var resp bridgev2.MatrixReactionPreResponse
+	if pressed, err := tc.maybePressButtonByReaction(log.WithContext(ctx), msg); pressed {
+		return resp, err
+	}
 	if err := tc.clientInitialized.Wait(ctx); err != nil {
 		return resp, err
 	}
@@ -1154,6 +1193,15 @@ func (tc *TelegramClient) HandleMatrixReactionRemove(ctx context.Context, msg *b
 	return tc.humaniseSendError(err)
 }
 
+func isChannelPostReceipt(msg *bridgev2.MatrixReadReceipt, channelID int64) bool {
+	post := msg.ExactMessage
+	if msg.Implicit || msg.Receipt.IsThread() || post == nil || post.Room != msg.Portal.PortalKey || post.ThreadRoot != "" {
+		return false
+	}
+	postChannelID, postID, err := ids.ParseMessageID(post.ID)
+	return err == nil && postChannelID == channelID && postID > 0
+}
+
 func (tc *TelegramClient) HandleMatrixReadReceipt(ctx context.Context, msg *bridgev2.MatrixReadReceipt) error {
 	if msg.Portal.RoomType == database.RoomTypeSpace {
 		return nil
@@ -1169,6 +1217,10 @@ func (tc *TelegramClient) HandleMatrixReadReceipt(ctx context.Context, msg *brid
 	}
 	if msg.Portal.Metadata.(*PortalMetadata).IsForumGeneral {
 		topicID = 1
+	}
+	if _, isChannel := tc.isBroadcastPortal(msg.Portal); isChannel && !isChannelPostReceipt(msg, portalID) {
+		go tc.maybePollComments(context.WithoutCancel(ctx), msg.Portal)
+		return nil
 	}
 	if err := tc.clientInitialized.Wait(ctx); err != nil {
 		return err
@@ -1262,6 +1314,7 @@ func (tc *TelegramClient) HandleMatrixReadReceipt(ctx context.Context, msg *brid
 			meta := msg.Portal.Metadata.(*PortalMetadata)
 			randomID := meta.SponsoredMessageRandomID
 			if !tc.metadata.IsBot &&
+				tc.adsMode() == AdsModeOn &&
 				randomID != nil &&
 				time.Since(meta.SponsoredMessagePollTS.Time) < 15*time.Minute &&
 				(meta.SponsoredMessageEventID == msg.EventID || msg.Receipt.Timestamp.After(meta.SponsoredMessagePollTS.Time)) &&
@@ -1282,6 +1335,7 @@ func (tc *TelegramClient) HandleMatrixReadReceipt(ctx context.Context, msg *brid
 
 	// Poll for reactions (non-blocking to avoid deadlock when portal event buffer is disabled)
 	go func() {
+		tc.maybePollComments(context.WithoutCancel(ctx), msg.Portal)
 		err := tc.maybePollForReactions(ctx, msg.Portal)
 		if err != nil {
 			log.Err(err).Msg("failed to poll for reactions after read receipt")
@@ -1296,7 +1350,7 @@ func (tc *TelegramClient) HandleMatrixReadReceipt(ctx context.Context, msg *brid
 	if (topicID == 0 || msg.Portal.Metadata.(*PortalMetadata).IsForumGeneral) &&
 		time.Since(meta.LastSync.Time) > 72*time.Hour {
 		log.Debug().Msg("Scheduling chat resync on read receipt")
-		go tc.userLogin.QueueRemoteEvent(&simplevent.ChatResync{
+		go tc.queueRemoteEvent(&simplevent.ChatResync{
 			EventMeta: simplevent.EventMeta{
 				Type:      bridgev2.RemoteEventChatResync,
 				PortalKey: msg.Portal.PortalKey,

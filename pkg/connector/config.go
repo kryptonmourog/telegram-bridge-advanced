@@ -96,16 +96,76 @@ type TelegramConfig struct {
 	ContactNames                         bool                `yaml:"contact_names"`
 	MaxMemberCount                       int                 `yaml:"max_member_count"`
 	MaxTelegramDelete                    int                 `yaml:"max_telegram_delete"`
+	FolderSpaces                         FolderSpacesConfig  `yaml:"folder_spaces"`
 	AlwaysCustomEmojiReaction            bool                `yaml:"always_custom_emoji_reaction"`
 	SavedMessagesAvatar                  id.ContentURIString `yaml:"saved_message_avatar"`
 	AlwaysTombstoneOnSupergroupMigration bool                `yaml:"always_tombstone_on_supergroup_migration"`
 	ImageAsFilePixels                    int                 `yaml:"image_as_file_pixels"`
 	DisableViewOnce                      bool                `yaml:"disable_view_once"`
 	VideoURLPreviewAsFile                bool                `yaml:"video_url_preview_as_file"`
+	MatrixRequestTimeout                 string              `yaml:"matrix_request_timeout"`
+	DirectMediaScope                     string              `yaml:"direct_media_scope"`
+	BackfillSplitMediaMB                 int64               `yaml:"backfill_split_media_mb"`
+	MaxInitialMessagesOverride           map[string]int      `yaml:"max_initial_messages_override"`
+	PersonalChannels                     bool                `yaml:"personal_channels"`
+	EncryptedDirectMedia                 string              `yaml:"encrypted_direct_media"`
+	CommentPoll                          CommentPollConfig   `yaml:"comment_poll"`
+	SkipMedia                            []SkipMediaRule     `yaml:"skip_media"`
 	BridgeCommunities                    bool                `yaml:"bridge_communities"`
 	ExtEvPolls                           bool                `yaml:"extev_polls"`
 	DisplaynameTemplate                  string              `yaml:"displayname_template"`
 	displaynameTemplate                  *template.Template  `yaml:"-"`
+}
+
+// CommentPollConfig sets how comments are fetched from discussion groups that send no updates (ones the
+// user isn't a member of).
+type CommentPollConfig struct {
+	OnReadSeconds     int `yaml:"on_read_seconds"`
+	BackgroundMinutes int `yaml:"background_minutes"`
+	BackgroundHours   int `yaml:"background_hours"`
+}
+
+const (
+	EncryptedDirectMediaOff   = "off"
+	EncryptedDirectMediaLarge = "large"
+	EncryptedDirectMediaAll   = "all"
+)
+
+const (
+	DirectMediaScopeAll      = "all"
+	DirectMediaScopeChannels = "channels"
+	DirectMediaScopeOff      = "off"
+)
+
+func (c TelegramConfig) GetDirectMediaScope() string {
+	if c.DirectMediaScope == "" {
+		return DirectMediaScopeChannels
+	}
+	return c.DirectMediaScope
+}
+
+// SkipMediaRule matches files that aren't bridged, see skip_media in the example config.
+type SkipMediaRule struct {
+	Portal    string `yaml:"portal"`
+	Message   string `yaml:"message"`
+	MinSizeMB int64  `yaml:"min_size_mb"`
+}
+
+// ShouldSkipMedia reports whether a file of the message must not be bridged.
+func (c TelegramConfig) ShouldSkipMedia(portalID, messageID string, size int64) bool {
+	for _, rule := range c.SkipMedia {
+		if rule.Portal == "" || rule.Portal != portalID {
+			continue
+		}
+		if rule.Message != "" && rule.Message != messageID {
+			continue
+		}
+		if rule.MinSizeMB > 0 && size < rule.MinSizeMB*1024*1024 {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func (c TelegramConfig) ShouldBridge(participantCount int) bool {
@@ -197,12 +257,25 @@ func upgradeConfig(helper up.Helper) {
 	helper.Copy(up.Bool, "contact_names")
 	helper.Copy(up.Int, "max_member_count")
 	helper.Copy(up.Int, "max_telegram_delete")
+	helper.Copy(up.Bool, "folder_spaces", "enabled")
+	helper.Copy(up.Str, "folder_spaces", "default_language")
+	helper.Copy(up.Bool, "folder_spaces", "prioritize_personal_folders")
 	helper.Copy(up.Bool, "always_custom_emoji_reaction")
 	helper.Copy(up.Str, "saved_message_avatar")
 	helper.Copy(up.Bool, "always_tombstone_on_supergroup_migration")
 	helper.Copy(up.Int, "image_as_file_pixels")
 	helper.Copy(up.Bool, "disable_view_once")
 	helper.Copy(up.Bool, "video_url_preview_as_file")
+	helper.Copy(up.Str|up.Null, "matrix_request_timeout")
+	helper.Copy(up.Str, "direct_media_scope")
+	helper.Copy(up.Int, "backfill_split_media_mb")
+	helper.Copy(up.Map, "max_initial_messages_override")
+	helper.Copy(up.Bool, "personal_channels")
+	helper.Copy(up.Str, "encrypted_direct_media")
+	helper.Copy(up.Int, "comment_poll", "on_read_seconds")
+	helper.Copy(up.Int, "comment_poll", "background_minutes")
+	helper.Copy(up.Int, "comment_poll", "background_hours")
+	helper.Copy(up.List, "skip_media")
 	helper.Copy(up.Bool, "bridge_communities")
 	helper.Copy(up.Bool, "extev_polls")
 	helper.Copy(up.Str, "displayname_template")
@@ -220,6 +293,7 @@ func (tc *TelegramConnector) GetConfig() (example string, data any, upgrader up.
 			{"sync"},
 			{"takeout"},
 			{"max_member_count"},
+			{"folder_spaces"},
 		},
 		Base: ExampleConfig,
 	}
@@ -234,6 +308,9 @@ func (tc *TelegramConnector) ValidateConfig() error {
 	}
 	if !slices.Contains([]string{"disable", "gif", "png", "webp", "webm"}, tc.Config.AnimatedSticker.Target) {
 		return fmt.Errorf("unsupported animated sticker target: %s", tc.Config.AnimatedSticker.Target)
+	}
+	if !slices.Contains([]string{DirectMediaScopeAll, DirectMediaScopeChannels, DirectMediaScopeOff}, tc.Config.GetDirectMediaScope()) {
+		return fmt.Errorf("unsupported direct media scope: %s", tc.Config.DirectMediaScope)
 	}
 	return nil
 }
