@@ -59,12 +59,16 @@ func (tc *TelegramClient) syncForumTopics(ctx context.Context, channel *tg.Chann
 		if !exists && !allowCreate {
 			continue
 		}
+		if err = tc.main.Store.Topic.Add(ctx, channel.ID, topic.ID); err != nil {
+			log.Err(err).Int("topic_id", topic.ID).Msg("Failed to store forum topic")
+			continue
+		}
 		topMessage := topic.TopMessage
 		res := tc.queueRemoteEvent(&simplevent.ChatResync{
 			EventMeta: simplevent.EventMeta{
 				Type:         bridgev2.RemoteEventChatResync,
 				PortalKey:    key,
-				CreatePortal: true,
+				CreatePortal: allowCreate,
 				LogContext: func(c zerolog.Context) zerolog.Context {
 					return c.Str("update", "forum topic sync").Int("topic_id", topic.ID)
 				},
@@ -116,7 +120,7 @@ func (tc *TelegramClient) listForumTopics(ctx context.Context, channel *tg.Chann
 			seen[topic.ID] = struct{}{}
 			out = append(out, topic)
 		}
-		if len(resp.Topics) < req.Limit || last == nil || len(out) >= resp.Count {
+		if len(resp.Topics) < req.Limit || last == nil || last.ID == req.OffsetTopic || len(out) >= resp.Count {
 			break
 		}
 		req.OffsetTopic = last.ID

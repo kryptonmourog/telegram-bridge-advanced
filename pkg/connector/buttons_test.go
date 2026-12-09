@@ -17,14 +17,23 @@
 package connector
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
+	_ "github.com/mattn/go-sqlite3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.mau.fi/util/dbutil"
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/event"
 
+	"go.mau.fi/mautrix-telegram/pkg/connector/ids"
+	"go.mau.fi/mautrix-telegram/pkg/connector/store"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/bin"
+	"go.mau.fi/mautrix-telegram/pkg/gotd/telegram"
 	"go.mau.fi/mautrix-telegram/pkg/gotd/tg"
 )
 
@@ -138,4 +147,61 @@ func TestAppendButtonsToContent(t *testing.T) {
 	assert.Equal(t, "image.jpg", photo.FileName, "file name is kept when the buttons become the caption")
 	assert.Contains(t, photo.Body, "Buttons (click the number reaction or reply with the number):\n1. Free projects")
 	assert.NotContains(t, photo.Body, "image.jpg")
+}
+
+func TestButtonRPC(t *testing.T) {
+	ctx := t.Context()
+	db, err := dbutil.NewWithDialect(":memory:", "sqlite3")
+	require.NoError(t, err)
+	db.RawDB.SetMaxOpenConns(1)
+	t.Cleanup(func() { _ = db.RawDB.Close() })
+	require.NoError(t, database.New("telegram", database.MetaTypes{}, db).Upgrade(ctx))
+	st := store.NewStore(db, dbutil.NoopLogger)
+	require.NoError(t, st.Upgrade(ctx))
+	var request bin.Encoder
+	capture := telegram.MiddlewareFunc(func(tg.Invoker) telegram.InvokeFunc {
+		return func(_ context.Context, input bin.Encoder, _ bin.Decoder) error {
+			request = input
+			return nil
+		}
+	})
+	tc := &TelegramClient{
+		ScopedStore: st.GetScopedStore(1),
+		client: telegram.NewClient(telegram.TestAppID, telegram.TestAppHash, telegram.Options{
+			Middlewares: []telegram.Middleware{capture},
+		}),
+	}
+	require.NoError(t, tc.ScopedStore.SetAccessHash(ctx, ids.PeerTypeChannel, 42, 123))
+	require.NoError(t, tc.ScopedStore.SetAccessHash(ctx, ids.PeerTypeUser, 42, 456))
+	portal := &bridgev2.Portal{Portal: &database.Portal{
+		PortalKey: networkid.PortalKey{ID: ids.MakeTopicPortalID(42, 8)},
+		Metadata:  &PortalMetadata{Settings: &RoomSettings{}},
+	}}
+	target := &database.Message{ID: ids.MakeMessageID(int64(42), 92)}
+	for _, data := range [][]byte{nil, {0, 0xff}} {
+		_, err = tc.pressCallbackButton(ctx, portal, target, MessageButton{Type: ButtonCallback, Data: data})
+		require.NoError(t, err)
+		cb := request.(*tg.MessagesGetBotCallbackAnswerRequest)
+		require.Equal(t, &tg.InputPeerChannel{ChannelID: 42, AccessHash: 123}, cb.Peer)
+		require.Equal(t, 92, cb.MsgID)
+		payload, present := cb.GetData()
+		require.True(t, present)
+		require.Equal(t, data, payload)
+	}
+	require.NoError(t, tc.sendButtonText(ctx, portal, target, "Yes"))
+	sent := request.(*tg.MessagesSendMessageRequest)
+	require.Equal(t, "Yes", sent.Message)
+	require.Equal(t, 8, sent.ReplyTo.(*tg.InputReplyToMessage).ReplyToMsgID)
+
+	portal.ID = ids.MakePortalID(ids.PeerTypeUser, 42)
+	target.ThreadRoot = ids.MakeMessageID(nil, 18)
+	require.NoError(t, tc.sendButtonText(ctx, portal, target, "No"))
+	sent = request.(*tg.MessagesSendMessageRequest)
+	require.Equal(t, &tg.InputPeerUser{UserID: 42, AccessHash: 456}, sent.Peer)
+	require.Equal(t, 18, sent.ReplyTo.(*tg.InputReplyToMessage).ReplyToMsgID)
+
+	target.Metadata = &MessageMetadata{Buttons: convertReplyMarkup(testInlineMarkup())}
+	portal.Metadata.(*PortalMetadata).Settings.NoButtons = true
+	_, buttons := tc.firstPartWithButtons(ctx, portal, target)
+	require.Nil(t, buttons)
 }

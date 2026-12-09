@@ -311,7 +311,9 @@ func (tc *TelegramClient) getContactsCached(ctx context.Context) (contacts *tg.C
 				}
 				tc.cachedContactsHash = h.Sum()
 			case *tg.ContactsContactsNotModified:
-				// No changes
+				if tc.cachedContacts == nil {
+					tc.cachedContacts = &tg.ContactsContacts{}
+				}
 				return &tg.ContactsContacts{}, nil
 			default:
 				return nil, fmt.Errorf("unexpected contacts type: %T", c)

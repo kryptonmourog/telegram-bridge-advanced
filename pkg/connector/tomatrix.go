@@ -29,7 +29,6 @@ import (
 	"time"
 
 	"github.com/rs/zerolog"
-	"go.mau.fi/util/exfmt"
 	"go.mau.fi/util/exmime"
 	"go.mau.fi/util/ptr"
 	"maunium.net/go/mautrix/bridgev2"
@@ -74,6 +73,8 @@ func mediaHashID(ctx context.Context, m tg.MessageMediaClass) []byte {
 		} else {
 			zerolog.Ctx(ctx).Debug().Msg("Attempted to get hash for nil document")
 		}
+	case *tg.MessageMediaWidget:
+		return binary.BigEndian.AppendUint32(nil, media.TypeID())
 	case *tg.MessageMediaWebPage:
 		return nil
 	default:
@@ -110,7 +111,9 @@ func (tc *TelegramClient) mediaToMatrix(
 		}
 		// Already handled in the message handling
 		return nil, nil, nil
-	case tg.MessageMediaUnsupportedTypeID, tg.MessageMediaWidgetTypeID:
+	case tg.MessageMediaWidgetTypeID:
+		return unsupportedMessagePart(msg, tc.folderSpaces.language()), nil, mediaHashID(ctx, media)
+	case tg.MessageMediaUnsupportedTypeID:
 		return unsupportedMessagePart(msg, tc.folderSpaces.language()), nil, nil
 	case tg.MessageMediaPhotoTypeID, tg.MessageMediaDocumentTypeID:
 		if media.TypeID() == tg.MessageMediaPhotoTypeID && skipMediaByRoomSettings(portal, 0) {
@@ -417,41 +420,36 @@ func (tc *TelegramClient) convertServiceToMatrix(
 		}
 		cm = wrapTextInConvertedContent(body)
 	case *tg.MessageActionPhoneCall:
-		var body strings.Builder
+		prefix := "Call "
 		if action.Video {
-			body.WriteString("Video call ")
-		} else {
-			body.WriteString("Call ")
+			prefix = "Video call "
 		}
-		unknown := false
+		var status string
 		switch action.Reason.(type) {
 		case *tg.PhoneCallDiscardReasonMissed:
-			body.WriteString("missed")
+			status = "missed"
 		case *tg.PhoneCallDiscardReasonDisconnect:
-			body.WriteString("disconnected")
+			status = "disconnected"
 		case *tg.PhoneCallDiscardReasonHangup, nil:
-			body.WriteString("ended")
+			status = "ended"
 		case *tg.PhoneCallDiscardReasonBusy:
-			body.WriteString("rejected")
+			status = "rejected"
 		default:
-			unknown = true
 			zerolog.Ctx(ctx).Warn().Stringer("end_reason", action.Reason).Msg("Unknown call end reason")
 		}
-
-		if action.Duration > 0 {
-			body.WriteString(" (")
-			body.WriteString(exfmt.Duration(time.Duration(action.Duration) * time.Second))
-			body.WriteString(")")
-		}
-		if !unknown {
-			cm = wrapTextInConvertedContent(body.String())
+		if status != "" {
+			body := tc.tl(prefix + status)
+			if action.Duration > 0 {
+				body += " (" + tc.formatDuration(time.Duration(action.Duration)*time.Second) + ")"
+			}
+			cm = wrapTextInConvertedContent(body)
 		}
 	case *tg.MessageActionGroupCall:
 		var body string
 		if action.Duration == 0 {
-			body = "Started a video chat"
+			body = tc.tl("Started a video chat")
 		} else {
-			body = fmt.Sprintf("Ended the video chat (%s)", exfmt.Duration(time.Duration(action.Duration)*time.Second))
+			body = fmt.Sprintf(tc.tl("Ended the video chat (%s)"), tc.formatDuration(time.Duration(action.Duration)*time.Second))
 		}
 		cm = wrapConvertedContent(&event.MessageEventContent{
 			MsgType: event.MsgNotice,
@@ -464,8 +462,6 @@ func (tc *TelegramClient) convertServiceToMatrix(
 	case *tg.MessageActionInviteToGroupCall:
 		var body, formatted strings.Builder
 		var mentions event.Mentions
-		body.WriteString("Invited ")
-		formatted.WriteString("Invited ")
 		for i, userID := range action.Users {
 			if i > 0 {
 				body.WriteString(", ")
@@ -485,20 +481,19 @@ func (tc *TelegramClient) convertServiceToMatrix(
 				formatted.WriteString(fmt.Sprintf(`<a href="%s">%s</a>`, ghost.Intent.GetMXID().URI().MatrixToURL(), html.EscapeString(name)))
 			}
 		}
-		body.WriteString(" to the video chat")
-		formatted.WriteString(" to the video chat")
+		template := tc.tl("Invited %s to the video chat")
 		cm = wrapConvertedContent(&event.MessageEventContent{
 			MsgType:       event.MsgNotice,
-			Body:          body.String(),
+			Body:          fmt.Sprintf(template, body.String()),
 			Format:        event.FormatHTML,
-			FormattedBody: formatted.String(),
+			FormattedBody: fmt.Sprintf(template, formatted.String()),
 			Mentions:      &mentions,
 		})
 	case *tg.MessageActionGroupCallScheduled:
 		start := time.Unix(int64(action.ScheduleDate), 0)
 		cm = wrapConvertedContent(&event.MessageEventContent{
 			MsgType: event.MsgNotice,
-			Body:    fmt.Sprintf("Video chat scheduled for %s", start.Format("Jan 2, 15:04")),
+			Body:    fmt.Sprintf(tc.tl("Video chat scheduled for %s"), tc.formatDateTime(start)),
 			BeeperActionMessage: &event.BeeperActionMessage{
 				Type:     "call_scheduled",
 				CallType: event.BeeperActionMessageCallTypeVideo,

@@ -694,30 +694,7 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 			if err != nil {
 				return nil, err
 			}
-			if channel.ParticipantsCount == 0 && tc.main.Config.MaxMemberCount >= 0 {
-				// Topic responses usually leave out the member count, which would let topics of
-				// huge forums past max_member_count, so get it from the full channel.
-				count, err := tc.getForumMemberCount(ctx, id, accessHash)
-				if err != nil {
-					return nil, err
-				}
-				channelCopy := *channel
-				channelCopy.SetParticipantsCount(count)
-				channel = &channelCopy
-			}
-			info, mfm, err := tc.wrapChatInfo(portal.ID, channel)
-			if err != nil {
-				return nil, err
-			}
-			tc.overrideChatInfoWithTopic(info, channel.ID, topic)
-			info.UserLocal = &bridgev2.UserLocalPortalInfo{
-				MutedUntil: tc.topicMute(ctx, &tg.InputPeerChannel{ChannelID: id, AccessHash: accessHash}, topic.NotifySettings),
-			}
-			err = tc.fillTopicMembers(ctx, id, mfm, info.Members)
-			if err != nil {
-				zerolog.Ctx(ctx).Err(err).Msg("Failed to get channel members")
-			}
-			return info, nil
+			return tc.wrapForumTopicInfo(ctx, portal.ID, &tg.InputPeerChannel{ChannelID: id, AccessHash: accessHash}, channel, topic)
 		}
 		if cached, ok := tc.channelMemberCounts.Load(id); ok && time.Since(cached.(channelMemberCount).fetchedAt) < time.Hour &&
 			!tc.main.Config.ShouldBridge(cached.(channelMemberCount).count) {
@@ -790,6 +767,33 @@ func (tc *TelegramClient) getForumMemberCount(ctx context.Context, channelID, ac
 	}
 	tc.channelMemberCounts.Store(channelID, channelMemberCount{count: channelFull.ParticipantsCount, fetchedAt: time.Now()})
 	return channelFull.ParticipantsCount, nil
+}
+
+func (tc *TelegramClient) wrapForumTopicInfo(ctx context.Context, portalID networkid.PortalID, peer *tg.InputPeerChannel, channel *tg.Channel, topic *tg.ForumTopic) (*bridgev2.ChatInfo, error) {
+	if channel.ParticipantsCount == 0 && tc.main.Config.MaxMemberCount >= 0 {
+		// Topic responses usually leave out the member count, which would let topics of
+		// huge forums past max_member_count, so get it from the full channel.
+		count, err := tc.getForumMemberCount(ctx, peer.ChannelID, peer.AccessHash)
+		if err != nil {
+			return nil, err
+		}
+		channelCopy := *channel
+		channelCopy.SetParticipantsCount(count)
+		channel = &channelCopy
+	}
+	info, mfm, err := tc.wrapChatInfo(portalID, channel)
+	if err != nil {
+		return nil, err
+	}
+	tc.overrideChatInfoWithTopic(info, channel.ID, topic)
+	info.UserLocal = &bridgev2.UserLocalPortalInfo{
+		MutedUntil: tc.topicMute(ctx, peer, topic.NotifySettings),
+	}
+	err = tc.fillTopicMembers(ctx, channel.ID, mfm, info.Members)
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Msg("Failed to get channel members")
+	}
+	return info, nil
 }
 
 // withFullParticipantsCount returns a copy of a channel with the member count from its full info

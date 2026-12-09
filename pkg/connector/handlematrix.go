@@ -1053,10 +1053,10 @@ func (tc *TelegramClient) PreHandleMatrixReaction(ctx context.Context, msg *brid
 		Str("key", msg.Content.RelatesTo.Key).
 		Logger()
 	var resp bridgev2.MatrixReactionPreResponse
-	if pressed, err := tc.maybePressButtonByReaction(log.WithContext(ctx), msg); pressed {
+	if err := tc.clientInitialized.Wait(ctx); err != nil {
 		return resp, err
 	}
-	if err := tc.clientInitialized.Wait(ctx); err != nil {
+	if pressed, err := tc.maybePressButtonByReaction(log.WithContext(ctx), msg); pressed {
 		return resp, err
 	}
 

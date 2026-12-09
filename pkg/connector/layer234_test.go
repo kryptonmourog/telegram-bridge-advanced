@@ -37,7 +37,10 @@ func TestLayer234TL(t *testing.T) {
 	req := &tg.MessagesGetForumTopicsRequest{
 		Peer: &tg.InputPeerChannel{ChannelID: 42}, OffsetTopic: 8, OffsetID: 92, OffsetDate: 123, Limit: 100,
 	}
-	checkTLRoundTrip(t, req, &tg.MessagesGetForumTopicsRequest{})
+	withoutFilter := &tg.MessagesGetForumTopicsRequest{}
+	checkTLRoundTrip(t, req, withoutFilter)
+	_, hasFilter := withoutFilter.GetClosed()
+	require.False(t, hasFilter)
 	req.SetClosed(false)
 	decoded := &tg.MessagesGetForumTopicsRequest{}
 	checkTLRoundTrip(t, req, decoded)
@@ -53,6 +56,12 @@ func TestLayer234TL(t *testing.T) {
 	checkTLRoundTrip(t, update, decodedUpdate)
 	_, hasPts := decodedUpdate.GetPts()
 	require.False(t, hasPts)
+	lastID, hasLastID := decodedUpdate.GetLastMsgID()
+	lastDate, hasLastDate := decodedUpdate.GetLastMsgDate()
+	require.True(t, hasLastID)
+	require.True(t, hasLastDate)
+	require.Equal(t, 92, lastID)
+	require.Equal(t, 123, lastDate)
 }
 
 func checkTLRoundTrip[T interface {
@@ -112,6 +121,16 @@ func TestWidgetPlaceholder(t *testing.T) {
 	require.NotContains(t, converted.Parts[0].Content.Body, "Continue")
 	require.Nil(t, converted.Parts[0].DBMetadata.(*MessageMetadata).Buttons)
 
+	widgetHash := converted.Parts[0].DBMetadata.(*MessageMetadata).ContentHash
+	decoded.Payload = []byte("different widget, same placeholder")
+	updated, err := tc.convertToMatrix(t.Context(), portal, nil, msg)
+	require.NoError(t, err)
+	require.Equal(t, widgetHash, updated.Parts[0].DBMetadata.(*MessageMetadata).ContentHash)
+
+	plain := &tg.Message{ID: msg.ID, PeerID: msg.PeerID, Message: msg.Message}
+	updated, err = tc.convertToMatrix(t.Context(), portal, nil, plain)
+	require.NoError(t, err)
+	require.NotEqual(t, widgetHash, updated.Parts[0].DBMetadata.(*MessageMetadata).ContentHash)
 }
 
 func TestCommunityFullMute(t *testing.T) {
@@ -146,4 +165,34 @@ func TestCommunityFullMute(t *testing.T) {
 	chatInfo, _, err = tc.wrapFullChatInfo(t.Context(), key, response)
 	require.NoError(t, err)
 	require.Equal(t, time.Unix(1960000000, 0), *chatInfo.UserLocal.MutedUntil)
+}
+
+func TestCallWithoutDiscardReason(t *testing.T) {
+	tc := &TelegramClient{main: &TelegramConnector{}, metadata: &UserLoginMetadata{}}
+	tc.folderSpaces = &folderSpaceManager{tc: tc}
+	tc.main.Config.FolderSpaces.DefaultLanguage = "ru"
+	call := &tg.MessageService{ID: 92, PeerID: &tg.PeerChannel{ChannelID: 42},
+		Action: &tg.MessageActionPhoneCall{Video: true, Duration: 65}}
+	converted, err := tc.convertServiceToMatrix(t.Context(), nil, nil, call)
+	require.NoError(t, err)
+	require.Equal(t, "Видеозвонок завершён (1 мин 5 с)", converted.Parts[0].Content.Body)
+
+	call.Action = &tg.MessageActionGroupCallScheduled{ScheduleDate: 1920000000}
+	converted, err = tc.convertServiceToMatrix(t.Context(), nil, nil, call)
+	require.NoError(t, err)
+	require.Contains(t, converted.Parts[0].Content.Body, "Видеочат запланирован")
+	require.Equal(t, event.BeeperActionMessageType("call_scheduled"), converted.Parts[0].Content.BeeperActionMessage.Type)
+	require.Equal(t, bridgev2.EventSender{}, tc.getEventSender(call, true))
+}
+
+func TestForumTopicRecoveryChecksParentSize(t *testing.T) {
+	tc := &TelegramClient{main: &TelegramConnector{}, metadata: &UserLoginMetadata{}}
+	tc.main.Config.MaxMemberCount = 100
+	tc.channelMemberCounts.Store(int64(42), channelMemberCount{count: 101, fetchedAt: time.Now()})
+	channel := &tg.Channel{ID: 42, Forum: true, Megagroup: true, Photo: &tg.ChatPhotoEmpty{}}
+	topic := &tg.ForumTopic{ID: 8}
+	info, err := tc.wrapForumTopicInfo(t.Context(), ids.MakeTopicPortalID(42, topic.ID), channel.AsInputPeer(), channel, topic)
+	require.ErrorContains(t, err, "too many participants (101)")
+	require.Nil(t, info)
+	require.Zero(t, channel.ParticipantsCount)
 }

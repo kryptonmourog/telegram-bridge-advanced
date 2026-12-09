@@ -471,6 +471,7 @@ func (tc *TelegramClient) syncNormalDialog(
 		portal.Metadata.(*PortalMetadata).ReadUpTo = dialog.TopMessage
 	}
 
+	var forum *tg.Channel
 	var chatInfo *bridgev2.ChatInfo
 	switch peer := dialog.Peer.(type) {
 	case *tg.PeerUser:
@@ -526,6 +527,7 @@ func (tc *TelegramClient) syncNormalDialog(
 				log.Err(err).Msg("Failed to get channel members")
 			}
 			if channel.Forum {
+				forum = channel
 			}
 		case *tg.ChannelForbidden:
 			log.Debug().
@@ -637,11 +639,9 @@ func (tc *TelegramClient) syncNormalDialog(
 			return err
 		}
 	}
-	if peer, ok := dialog.Peer.(*tg.PeerChannel); ok {
-		if channel, ok := chats[peer.ChannelID].(*tg.Channel); ok && channel.Forum {
-			// Topics are created in the background, each may backfill a lot.
-			go tc.syncForumTopics(context.WithoutCancel(ctx), channel, allowCreate)
-		}
+	if forum != nil && !tc.metadata.IsBot {
+		// Each topic can trigger a backfill. Stop background sync when the client disconnects.
+		go tc.syncForumTopics(log.WithContext(tc.clientCtx), forum, allowCreate)
 	}
 	return nil
 }
@@ -709,13 +709,9 @@ func (tc *TelegramClient) recoverForumTopics(ctx context.Context, peer *tg.Input
 					CreatePortal: allowCreate,
 				},
 				GetChatInfoFunc: func(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
-					info, mfm, err := tc.wrapChatInfo(portal.ID, channel)
+					info, err := tc.wrapForumTopicInfo(ctx, portal.ID, peer, channel, topic)
 					if err != nil {
 						return nil, fmt.Errorf("%w: %w", ErrChatInfoUnavailable, err)
-					}
-					tc.overrideChatInfoWithTopic(info, channel.ID, topic)
-					if err = tc.fillTopicMembers(ctx, channel.ID, mfm, info.Members); err != nil {
-						zerolog.Ctx(ctx).Err(err).Msg("Failed to get channel members")
 					}
 					return info, nil
 				},

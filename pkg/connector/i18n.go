@@ -669,6 +669,7 @@ var ruTranslations = map[string]string{
 	"Call rejected":                       "Звонок отклонён",
 	"Started a video call":                "Начат видеозвонок",
 	"Started a call":                      "Начат звонок",
+	"Invited %s to the video chat":        "Приглашение в видеочат для %s",
 	"Started a video chat":                "Начат видеочат",
 	"Ended the video chat (%s)":           "Видеочат завершён (%s)",
 	"Video chat scheduled for %s":         "Видеочат запланирован на %s",

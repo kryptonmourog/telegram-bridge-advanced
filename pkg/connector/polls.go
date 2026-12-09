@@ -600,6 +600,9 @@ func (tc *TelegramClient) handlePollUpdates(ctx context.Context, updates tg.Upda
 
 // HandleMatrixPollStart creates the poll in Telegram.
 func (tc *TelegramClient) HandleMatrixPollStart(ctx context.Context, msg *bridgev2.MatrixPollStart) (*bridgev2.MatrixMessageResponse, error) {
+	if msg.Portal.RoomType == database.RoomTypeSpace {
+		return nil, errSpacePortal
+	}
 	if err := tc.clientInitialized.Wait(ctx); err != nil {
 		return nil, err
 	}
@@ -623,20 +626,9 @@ func (tc *TelegramClient) HandleMatrixPollStart(ctx context.Context, msg *bridge
 	}
 	req := &tg.MessagesSendMediaRequest{
 		Peer:     peer,
+		ReplyTo:  makeInputReplyTo(ctx, msg.ReplyTo, msg.ThreadRoot, topicID),
 		Media:    &tg.InputMediaPoll{Poll: poll},
 		RandomID: parseRandomID(msg.InputTransactionID),
-	}
-	if msg.ReplyTo != nil {
-		if _, replyID, err := ids.ParseMessageID(msg.ReplyTo.ID); err == nil {
-			req.ReplyTo = &tg.InputReplyToMessage{ReplyToMsgID: replyID}
-		}
-	}
-	if topicID > 0 {
-		if req.ReplyTo == nil {
-			req.ReplyTo = &tg.InputReplyToMessage{ReplyToMsgID: topicID}
-		} else {
-			req.ReplyTo.(*tg.InputReplyToMessage).TopMsgID = topicID
-		}
 	}
 	updates, err := tc.client.API().MessagesSendMedia(ctx, req)
 	if err != nil {

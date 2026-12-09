@@ -316,7 +316,7 @@ var errButtonPressed = bridgev2.WrapErrorInStatus(errors.New("handled as a bot b
 
 // firstPartWithButtons returns the first part of a message, which holds its buttons.
 func (tc *TelegramClient) firstPartWithButtons(ctx context.Context, portal *bridgev2.Portal, msg *database.Message) (*database.Message, *MessageButtons) {
-	if msg == nil {
+	if msg == nil || portalSettings(portal).NoButtons {
 		return nil, nil
 	}
 	first := msg
@@ -378,7 +378,7 @@ func (tc *TelegramClient) maybePressButtonByReaction(ctx context.Context, msg *b
 	}
 	button := mb.Buttons[idx]
 	if button.Type == ButtonText {
-		if err = tc.sendButtonText(ctx, msg.Portal, button.Text); err != nil {
+		if err = tc.sendButtonText(ctx, msg.Portal, target, button.Text); err != nil {
 			tc.sendButtonNotice(ctx, msg.Portal, buttonText(tc.folderSpaces.language(), "failed")+": "+err.Error(), "")
 		}
 		return true, errButtonPressed
@@ -429,25 +429,28 @@ func (tc *TelegramClient) pressCallbackButton(ctx context.Context, portal *bridg
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	return tc.client.API().MessagesGetBotCallbackAnswer(ctx, &tg.MessagesGetBotCallbackAnswerRequest{
-		Peer:  peer,
-		MsgID: msgID,
-		Data:  button.Data,
-	})
+	req := &tg.MessagesGetBotCallbackAnswerRequest{Peer: peer, MsgID: msgID}
+	req.SetData(button.Data)
+	return tc.client.API().MessagesGetBotCallbackAnswer(ctx, req)
 }
 
 // sendButtonText sends the text of a reply keyboard button like the Telegram app does. Telegram
 // echoes it back, so it shows up in Matrix as a normal message.
-func (tc *TelegramClient) sendButtonText(ctx context.Context, portal *bridgev2.Portal, text string) error {
-	peer, _, err := tc.inputPeerForPortalID(ctx, portal.ID)
+func (tc *TelegramClient) sendButtonText(ctx context.Context, portal *bridgev2.Portal, target *database.Message, text string) error {
+	peer, topicID, err := tc.inputPeerForPortalID(ctx, portal.ID)
 	if err != nil {
 		return err
+	}
+	var root *database.Message
+	if target.ThreadRoot != "" {
+		root = &database.Message{ID: target.ThreadRoot}
 	}
 	var randomID [8]byte
 	_, _ = rand.Read(randomID[:])
 	_, err = tc.client.API().MessagesSendMessage(ctx, &tg.MessagesSendMessageRequest{
 		Peer:     peer,
 		Message:  text,
+		ReplyTo:  makeInputReplyTo(ctx, nil, root, topicID),
 		RandomID: int64(binary.LittleEndian.Uint64(randomID[:])),
 	})
 	return err

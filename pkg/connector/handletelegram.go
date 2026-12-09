@@ -596,146 +596,6 @@ func (tc *TelegramClient) handleServiceMessage(ctx context.Context, msg *tg.Mess
 			},
 		})
 		return resultToError(res)
-	case *tg.MessageActionPhoneCall:
-		var body strings.Builder
-		if action.Video {
-			body.WriteString("Video call ")
-		} else {
-			body.WriteString("Call ")
-		}
-		switch action.Reason.TypeID() {
-		case tg.PhoneCallDiscardReasonMissedTypeID:
-			body.WriteString("missed")
-		case tg.PhoneCallDiscardReasonDisconnectTypeID:
-			body.WriteString("disconnected")
-		case tg.PhoneCallDiscardReasonHangupTypeID:
-			body.WriteString("ended")
-		case tg.PhoneCallDiscardReasonBusyTypeID:
-			body.WriteString("rejected")
-		default:
-			log.Warn().Stringer("end_reason", action.Reason).Msg("Unknown call end reason")
-			return nil
-		}
-		translated := tc.tl(body.String())
-		body.Reset()
-		body.WriteString(translated)
-
-		if action.Duration > 0 {
-			body.WriteString(" (")
-			body.WriteString(tc.formatDuration(time.Duration(action.Duration) * time.Second))
-			body.WriteString(")")
-		}
-
-		res := tc.queueRemoteEvent(&simplevent.Message[any]{
-			EventMeta: eventMeta.WithType(bridgev2.RemoteEventMessage),
-			ID:        ids.GetMessageIDFromMessage(msg),
-			ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data any) (*bridgev2.ConvertedMessage, error) {
-				return &bridgev2.ConvertedMessage{
-					Parts: []*bridgev2.ConvertedMessagePart{
-						{
-							Type:    event.EventMessage,
-							Content: &event.MessageEventContent{MsgType: event.MsgNotice, Body: body.String()},
-						},
-					},
-				}, nil
-			},
-		})
-		return resultToError(res)
-	case *tg.MessageActionGroupCall:
-		var body string
-		if action.Duration == 0 {
-			body = tc.tl("Started a video chat")
-		} else {
-			body = fmt.Sprintf(tc.tl("Ended the video chat (%s)"), tc.formatDuration(time.Duration(action.Duration)*time.Second))
-		}
-
-		res := tc.queueRemoteEvent(&simplevent.Message[any]{
-			EventMeta: eventMeta.WithType(bridgev2.RemoteEventMessage),
-			ID:        ids.GetMessageIDFromMessage(msg),
-			ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data any) (*bridgev2.ConvertedMessage, error) {
-				return &bridgev2.ConvertedMessage{
-					Parts: []*bridgev2.ConvertedMessagePart{{
-						Type: event.EventMessage,
-						Content: &event.MessageEventContent{
-							MsgType: event.MsgNotice,
-							Body:    body,
-							BeeperActionMessage: &event.BeeperActionMessage{
-								Type:     event.BeeperActionMessageCall,
-								CallType: event.BeeperActionMessageCallTypeVideo,
-							},
-						},
-					}},
-				}, nil
-			},
-		})
-		return resultToError(res)
-	case *tg.MessageActionInviteToGroupCall:
-		var body, html strings.Builder
-		var mentions event.Mentions
-		body.WriteString("Invited ")
-		html.WriteString("Invited ")
-		for i, userID := range action.Users {
-			if i > 0 {
-				body.WriteString(", ")
-			}
-
-			if ghost, err := tc.main.Bridge.GetGhostByID(ctx, ids.MakeUserID(userID)); err != nil {
-				return err
-			} else {
-				var name string
-				if username, err := tc.main.Store.Username.Get(ctx, ids.PeerTypeUser, userID); err != nil {
-					name = "@" + username
-				} else {
-					name = ghost.Name
-				}
-
-				mentions.UserIDs = append(mentions.UserIDs, ghost.Intent.GetMXID())
-				body.WriteString(name)
-				html.WriteString(fmt.Sprintf(`<a href="%s">@%s</a>`, ghost.Intent.GetMXID().URI().MatrixToURL(), name))
-			}
-		}
-		body.WriteString(" to the video chat")
-		html.WriteString(" to the video chat")
-		res := tc.queueRemoteEvent(&simplevent.Message[any]{
-			EventMeta: eventMeta.WithType(bridgev2.RemoteEventMessage),
-			ID:        ids.GetMessageIDFromMessage(msg),
-			ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data any) (*bridgev2.ConvertedMessage, error) {
-				return &bridgev2.ConvertedMessage{
-					Parts: []*bridgev2.ConvertedMessagePart{{
-						Type: event.EventMessage,
-						Content: &event.MessageEventContent{
-							MsgType:       event.MsgNotice,
-							Body:          body.String(),
-							Format:        event.FormatHTML,
-							FormattedBody: html.String(),
-							Mentions:      &mentions,
-						},
-					}},
-				}, nil
-			},
-		})
-		return resultToError(res)
-	case *tg.MessageActionGroupCallScheduled:
-		start := time.Unix(int64(action.ScheduleDate), 0)
-		res := tc.queueRemoteEvent(&simplevent.Message[any]{
-			EventMeta: eventMeta.
-				WithType(bridgev2.RemoteEventMessage).
-				WithSender(bridgev2.EventSender{}), // Telegram shows it as not coming from a specific user
-			ID: ids.GetMessageIDFromMessage(msg),
-			ConvertMessageFunc: func(ctx context.Context, portal *bridgev2.Portal, intent bridgev2.MatrixAPI, data any) (*bridgev2.ConvertedMessage, error) {
-				return &bridgev2.ConvertedMessage{
-					Parts: []*bridgev2.ConvertedMessagePart{{
-						Type: event.EventMessage,
-						Content: &event.MessageEventContent{
-							MsgType: event.MsgNotice,
-							Body:    fmt.Sprintf(tc.tl("Video chat scheduled for %s"), tc.formatDateTime(start)),
-						},
-					}},
-				}, nil
-			},
-		})
-		return resultToError(res)
-
 	case *tg.MessageActionChatMigrateTo:
 		log.Debug().
 			Str("old_portal_id", string(eventMeta.PortalKey.ID)).
@@ -944,6 +804,11 @@ type extendedEventSenderable interface {
 }
 
 func (tc *TelegramClient) getEventSender(msg baseTGMessage, isBroadcastChannel bool) bridgev2.EventSender {
+	if service, ok := msg.(*tg.MessageService); ok {
+		if _, scheduled := service.Action.(*tg.MessageActionGroupCallScheduled); scheduled {
+			return bridgev2.EventSender{}
+		}
+	}
 	if isBroadcastChannel && msg.GetPeerID().TypeID() == tg.PeerChannelTypeID {
 		// Always send as the channel in broadcast channels. We set a
 		// per-message profile to indicate the actual user it was from.
