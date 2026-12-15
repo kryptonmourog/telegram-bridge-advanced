@@ -17,11 +17,106 @@
 package connector
 
 import (
+	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"maunium.net/go/mautrix/bridgev2"
+	"maunium.net/go/mautrix/bridgev2/database"
+	"maunium.net/go/mautrix/bridgev2/networkid"
+
+	"go.mau.fi/mautrix-telegram/pkg/connector/ids"
+	"go.mau.fi/mautrix-telegram/pkg/gotd/bin"
+	"go.mau.fi/mautrix-telegram/pkg/gotd/telegram"
+	"go.mau.fi/mautrix-telegram/pkg/gotd/tg"
 )
+
+func TestUpdateChannelRoomCreation(t *testing.T) {
+	tc := &TelegramClient{main: &TelegramConnector{}, metadata: &UserLoginMetadata{}}
+	key := networkid.PortalKey{ID: ids.MakePortalID(ids.PeerTypeChannel, 42)}
+	future := time.Now().Add(time.Hour).Truncate(time.Second)
+	tc.notifyDefaults.set(notifyBroadcasts, future)
+	tc.notifyDefaults.set(notifyChats, future.Add(time.Hour))
+	for _, test := range []struct {
+		name      string
+		broadcast bool
+		explicit  bool
+		want      time.Time
+	}{
+		{"канал", true, false, future},
+		{"супергруппа", false, false, future.Add(time.Hour)},
+		{"явно включены", true, true, time.Unix(0, 0)},
+		{"явно выключены", false, true, future.Add(2 * time.Hour)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			channel := &tg.Channel{ID: 42, Broadcast: test.broadcast, Megagroup: !test.broadcast, Title: test.name, Photo: &tg.ChatPhotoEmpty{}}
+			evt := tc.channelUpdateResync(key, channel, nil)
+			portal := &bridgev2.Portal{Portal: &database.Portal{PortalKey: key}}
+			require.True(t, evt.ShouldCreatePortal())
+			info, err := evt.GetChatInfo(t.Context(), portal)
+			require.NoError(t, err)
+			// Если передать Members из кратких сведений, bridgev2 пропустит GetChatInfo.
+			require.Nil(t, info, "при вступлении нужны полные сведения с настройками уведомлений")
+
+			full := &tg.ChannelFull{ID: 42}
+			if test.explicit {
+				full.NotifySettings.SetMuteUntil(int(test.want.Unix()))
+			}
+			info, _, err = tc.fullChatInfoForPortal(t.Context(), portal, &tg.MessagesChatFull{
+				FullChat: full, Chats: []tg.ChatClass{channel},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, info.UserLocal)
+			require.Equal(t, &test.want, info.UserLocal.MutedUntil)
+
+			portal.MXID = "!existing:example.com"
+			info, err = evt.GetChatInfo(t.Context(), portal)
+			require.NoError(t, err)
+			require.Equal(t, channel.Title, *info.Name)
+			require.Nil(t, info.UserLocal, "обновление названия не должно менять уведомления")
+		})
+	}
+}
+
+func TestNotifyDefaultsPartialFetch(t *testing.T) {
+	tc := &TelegramClient{main: &TelegramConnector{}, metadata: &UserLoginMetadata{}}
+	want := time.Now().Add(time.Hour).Truncate(time.Second)
+	calls := 0
+	// Перехватываем запросы до отправки, без сети и сессии Telegram.
+	tc.client = telegram.NewClient(1, "", telegram.Options{
+		Middlewares: []telegram.Middleware{telegram.MiddlewareFunc(func(tg.Invoker) telegram.InvokeFunc {
+			return func(_ context.Context, in bin.Encoder, out bin.Decoder) error {
+				calls++
+				switch in.(*tg.AccountGetNotifySettingsRequest).Peer.(type) {
+				case *tg.InputNotifyChats:
+					return errors.New("настройки групп недоступны")
+				case *tg.InputNotifyBroadcasts:
+					out.(*tg.PeerNotifySettings).SetMuteUntil(int(want.Unix()))
+				default:
+					t.Fatalf("лишний запрос %T", in)
+				}
+				return nil
+			}
+		})},
+	})
+	tc.fetchNotifyDefault(t.Context(), notifyChats, true)
+	require.Nil(t, tc.effectiveMute(tg.PeerNotifySettings{}, notifyChats))
+	key := networkid.PortalKey{ID: ids.MakePortalID(ids.PeerTypeChannel, 42)}
+	portal := &bridgev2.Portal{Portal: &database.Portal{PortalKey: key}}
+	response := &tg.MessagesChatFull{
+		FullChat: &tg.ChannelFull{ID: 42},
+		Chats:    []tg.ChatClass{&tg.Channel{ID: 42, Broadcast: true, Photo: &tg.ChatPhotoEmpty{}}},
+	}
+	for range 2 {
+		info, _, err := tc.fullChatInfoForPortal(t.Context(), portal, response)
+		require.NoError(t, err)
+		require.Equal(t, &want, info.UserLocal.MutedUntil)
+	}
+	require.Equal(t, 2, calls)
+}
 
 func TestIsKnownTooLargeGroup(t *testing.T) {
 	// max_member_count 1000, like the config of the home bridge.
@@ -30,7 +125,7 @@ func TestIsKnownTooLargeGroup(t *testing.T) {
 
 	assert.False(t, tc.isKnownTooLargeGroup(channelID), "nothing is known before the first fetch")
 
-	tc.channelMemberCounts.Store(channelID, channelMemberCount{count: 1131, fetchedAt: time.Now()})
+	tc.channelUpdateResync(networkid.PortalKey{}, &tg.Channel{ID: channelID, Megagroup: true, ParticipantsCount: 1131}, nil)
 	assert.True(t, tc.isKnownTooLargeGroup(channelID), "a fresh count over the limit skips the chat")
 
 	tc.channelMemberCounts.Store(channelID, channelMemberCount{count: 1000, fetchedAt: time.Now()})

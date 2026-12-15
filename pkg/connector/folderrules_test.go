@@ -305,7 +305,8 @@ func TestEffectiveMute(t *testing.T) {
 	assert.Nil(t, tc.effectiveMute(tg.PeerNotifySettings{}, notifyBroadcasts), "an unknown default leaves the room as it is")
 	future := time.Now().Add(time.Hour).Truncate(time.Second)
 	tc.notifyDefaults.set(notifyBroadcasts, future)
-	tc.notifyDefaults.fetched = true
+	assert.Nil(t, tc.effectiveMute(tg.PeerNotifySettings{}, notifyUsers))
+	tc.notifyDefaults.set(notifyUsers, time.Time{})
 
 	assert.Equal(t, future, *tc.effectiveMute(tg.PeerNotifySettings{}, notifyBroadcasts), "a channel without its own setting follows the default")
 	assert.Equal(t, bridgev2.Unmuted, *tc.effectiveMute(tg.PeerNotifySettings{}, notifyUsers), "kinds without a muted default stay unmuted")

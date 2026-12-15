@@ -128,6 +128,13 @@ type memberFetchMeta struct {
 	IsForum            bool
 }
 
+func (m *memberFetchMeta) notifyKind() notifyKind {
+	if m.IsBroadcast {
+		return notifyBroadcasts
+	}
+	return notifyChats
+}
+
 func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, rawChat tg.ChatClass) (*bridgev2.ChatInfo, *memberFetchMeta, error) {
 	info := bridgev2.ChatInfo{
 		Type:        ptr.Ptr(database.RoomTypeDefault),
@@ -162,10 +169,7 @@ func (tc *TelegramClient) wrapChatInfo(portalID networkid.PortalID, rawChat tg.C
 		info.Name = &chat.Title
 		info.Members.TotalMemberCount = chat.ParticipantsCount
 		isMegagroup = chat.Megagroup
-		if isMegagroup && chat.ParticipantsCount > 0 {
-			// Cached here so that the chat sync fills it too, not only GetChatInfo.
-			tc.channelMemberCounts.Store(chat.ID, channelMemberCount{count: chat.ParticipantsCount, fetchedAt: time.Now()})
-		}
+		tc.cacheGroupMemberCount(chat)
 		info.Avatar, avatarErr = tc.convertChatPhoto(chat.AsInputPeer(), chat.Photo)
 		info.Members.PowerLevels = tc.getPowerLevelOverridesFromBannedRights(chat, chat.DefaultBannedRights)
 		if chat.Creator {
@@ -446,12 +450,9 @@ func (tc *TelegramClient) wrapFullChatInfo(portalID networkid.PortalID, fullChat
 		markFullSynced,
 	)
 
-	// Rooms created from an event (not from the dialog list) only get their mute from here.
+	// При создании комнаты по событию настройки приходят из полной информации о чате.
 	if info.UserLocal == nil {
-		kind := notifyChats
-		if mfm.IsBroadcast {
-			kind = notifyBroadcasts
-		}
+		kind := mfm.notifyKind()
 		switch typedFullChat := fullChat.FullChat.(type) {
 		case *tg.ChatFull:
 			info.UserLocal = &bridgev2.UserLocalPortalInfo{MutedUntil: tc.effectiveMute(typedFullChat.NotifySettings, kind)}
@@ -598,6 +599,21 @@ func (tc *TelegramClient) GetChatInfo(ctx context.Context, portal *bridgev2.Port
 	return info, nil
 }
 
+func (tc *TelegramClient) fullChatInfoForPortal(ctx context.Context, portal *bridgev2.Portal, full *tg.MessagesChatFull) (*bridgev2.ChatInfo, *memberFetchMeta, error) {
+	info, mfm, err := tc.wrapFullChatInfo(portal.ID, full)
+	if err != nil {
+		return nil, nil, err
+	}
+	// Событие может опередить начальную синхронизацию. Дожидаемся только
+	// недостающей настройки. У сообщества без notify_settings UserLocal == nil.
+	if portal.MXID == "" && !tc.metadata.IsBot && info.UserLocal != nil && info.UserLocal.MutedUntil == nil {
+		kind := mfm.notifyKind()
+		tc.fetchNotifyDefault(ctx, kind, false)
+		info.UserLocal.MutedUntil = tc.effectiveMute(tg.PeerNotifySettings{}, kind)
+	}
+	return info, mfm, nil
+}
+
 func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
 	peerType, id, topicID, err := ids.ParsePortalID(portal.ID)
 	if err != nil {
@@ -614,7 +630,7 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 		if err != nil {
 			return nil, err
 		}
-		info, _, err := tc.wrapFullChatInfo(portal.ID, fullChat)
+		info, _, err := tc.fullChatInfoForPortal(ctx, portal, fullChat)
 		return info, err
 	case ids.PeerTypeChannel:
 		accessHash, err := tc.ScopedStore.GetAccessHash(ctx, ids.PeerTypeChannel, id)
@@ -674,7 +690,7 @@ func (tc *TelegramClient) getChatInfo(ctx context.Context, portal *bridgev2.Port
 			// max_member_count only applies to groups, so channels with a feed are never cached
 			tc.channelMemberCounts.Store(id, channelMemberCount{count: channelFull.ParticipantsCount, fetchedAt: time.Now()})
 		}
-		info, mfm, err := tc.wrapFullChatInfo(portal.ID, fullChat)
+		info, mfm, err := tc.fullChatInfoForPortal(ctx, portal, fullChat)
 		if err != nil {
 			return nil, err
 		}
@@ -695,6 +711,12 @@ func isMegagroup(chats []tg.ChatClass, channelID int64) bool {
 		}
 	}
 	return false
+}
+
+func (tc *TelegramClient) cacheGroupMemberCount(channel *tg.Channel) {
+	if channel != nil && channel.Megagroup && channel.ParticipantsCount > 0 {
+		tc.channelMemberCounts.Store(channel.ID, channelMemberCount{count: channel.ParticipantsCount, fetchedAt: time.Now()})
+	}
 }
 
 // isKnownTooLargeGroup tells from the cached member count (no API calls) that a group is over max_member_count.

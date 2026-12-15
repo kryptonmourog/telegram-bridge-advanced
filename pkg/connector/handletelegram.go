@@ -120,6 +120,41 @@ func (tc *TelegramClient) onNotChannelMember(ctx context.Context, channelID int6
 	return tc.selfLeaveChat(ctx, tc.makePortalKeyFromID(ids.PeerTypeChannel, channelID, 0), fmt.Errorf("startup channel member check failed"))
 }
 
+func (tc *TelegramClient) channelUpdateResync(portalKey networkid.PortalKey, channel *tg.Channel, community *tg.Community) *simplevent.ChatResync {
+	// queueRemoteEvent может сразу отсеять слишком большую группу без запроса полной информации.
+	tc.cacheGroupMemberCount(channel)
+	return &simplevent.ChatResync{
+		EventMeta: simplevent.EventMeta{
+			Type:         bridgev2.RemoteEventChatResync,
+			PortalKey:    portalKey,
+			CreatePortal: true,
+			LogContext: func(c zerolog.Context) zerolog.Context {
+				return c.Str("tg_event", "updateChannel")
+			},
+		},
+		GetChatInfoFunc: func(_ context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
+			// В updateChannel нет notify_settings. Без готового ChatInfo bridgev2
+			// вызовет GetChatInfo перед созданием комнаты и загрузкой истории.
+			if portal.MXID == "" {
+				return nil, nil
+			}
+			var chatInfoClass tg.ChatClass
+			if channel != nil {
+				chatInfoClass = channel
+			} else if community != nil {
+				chatInfoClass = community
+			} else {
+				return nil, nil
+			}
+			chatInfo, _, err := tc.wrapChatInfo(portal.ID, chatInfoClass)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %w", ErrChatInfoUnavailable, err)
+			}
+			return chatInfo, nil
+		},
+	}
+}
+
 func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, update *tg.UpdateChannel) error {
 	log := zerolog.Ctx(ctx).With().
 		Str("handler", "on_update_channel").
@@ -168,34 +203,7 @@ func (tc *TelegramClient) onUpdateChannel(ctx context.Context, e tg.Entities, up
 		log.Debug().Msg("Update was for a left channel. Leaving the channel.")
 		return tc.selfLeaveChat(ctx, portalKey, fmt.Errorf("channel has left=true after UpdateChannel"))
 	}
-	res := tc.queueRemoteEvent(&simplevent.ChatResync{
-		EventMeta: simplevent.EventMeta{
-			Type:         bridgev2.RemoteEventChatResync,
-			PortalKey:    portalKey,
-			CreatePortal: true,
-			LogContext: func(c zerolog.Context) zerolog.Context {
-				return c.Str("tg_event", "updateChannel")
-			},
-		},
-		GetChatInfoFunc: func(ctx context.Context, portal *bridgev2.Portal) (*bridgev2.ChatInfo, error) {
-			var chatInfoClass tg.ChatClass
-			if channel != nil {
-				chatInfoClass = channel
-			} else if community != nil {
-				chatInfoClass = community
-			} else {
-				return nil, nil
-			}
-			chatInfo, mfm, err := tc.wrapChatInfo(portal.ID, chatInfoClass)
-			if err == nil && portal.MXID == "" {
-				err = tc.fillChannelMembers(ctx, mfm, chatInfo.Members)
-			}
-			if err != nil {
-				return nil, fmt.Errorf("%w: %w", ErrChatInfoUnavailable, err)
-			}
-			return chatInfo, nil
-		},
-	})
+	res := tc.queueRemoteEvent(tc.channelUpdateResync(portalKey, channel, community))
 	tc.folderSpaces.afterPossibleCreate(ctx, portalKey)
 	return resultToError(res)
 }
