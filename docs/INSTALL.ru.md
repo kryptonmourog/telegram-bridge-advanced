@@ -103,6 +103,7 @@ matrix_bridge_mautrix_telegram_bridge_personal_filtering_spaces: false
 matrix_bridge_mautrix_telegram_configuration_extension_yaml: |
   bridge:
     tag_only_on_create: false
+    bridge_mute: true
     mute_only_on_create: false
   network:
     folder_spaces:
@@ -311,7 +312,8 @@ network:
 | Ключ | Значение | Зачем |
 |---|---|---|
 | `bridge.personal_filtering_spaces` | `false` | иначе пространства папок выключены |
-| `bridge.tag_only_on_create`, `bridge.mute_only_on_create` | `false` | метки и заглушение синхронизируются всегда |
+| `bridge.bridge_mute` | `true` | переносить заглушение из Telegram в Matrix. При `false` мост пропускает его и при создании комнаты, и при обновлениях |
+| `bridge.tag_only_on_create`, `bridge.mute_only_on_create` | `false` | синхронизировать изменения меток и заглушения после создания комнаты |
 | `network.sync.update_limit`, `create_limit` | `-1` | переносить все чаты, а не последние N |
 | `network.max_member_count` | например `1000` | не переносить огромные группы |
 | `bridge.permissions` | `'example.org': user` | кто может пользоваться мостом; настройки общих комнат меняет только `admin` |

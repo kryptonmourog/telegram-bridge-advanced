@@ -41,7 +41,7 @@ require (
 	golang.org/x/net v0.63.0
 	golang.org/x/sync v0.25.0
 	gopkg.in/yaml.v3 v3.0.1
-	maunium.net/go/mautrix v0.33.1-0.20261208162210-dff47b19ac42
+	maunium.net/go/mautrix v0.33.1-0.20261213201413-cf6bee64bdf0
 	rsc.io/qr v0.2.0
 )
 
@@ -79,4 +79,4 @@ require (
 )
 
 // Use the fork with the bridge extensions.
-replace maunium.net/go/mautrix => github.com/kryptonmourog/mautrix-go-fork v0.33.0-adv.2.0.20261209164722-05b19cf20213
+replace maunium.net/go/mautrix => github.com/kryptonmourog/mautrix-go-fork v0.33.0-adv.2.0.20261215080357-30ba4a30a56d

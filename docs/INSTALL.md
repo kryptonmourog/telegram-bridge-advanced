@@ -104,6 +104,7 @@ matrix_bridge_mautrix_telegram_bridge_personal_filtering_spaces: false
 matrix_bridge_mautrix_telegram_configuration_extension_yaml: |
   bridge:
     tag_only_on_create: false
+    bridge_mute: true
     mute_only_on_create: false
   network:
     folder_spaces:
@@ -315,7 +316,8 @@ Recommended regular mautrix-telegram settings:
 | Key | Value | Why |
 |---|---|---|
 | `bridge.personal_filtering_spaces` | `false` | otherwise folder spaces are off |
-| `bridge.tag_only_on_create`, `bridge.mute_only_on_create` | `false` | tags and mute are always synced |
+| `bridge.bridge_mute` | `true` | sync mute settings from Telegram to Matrix. Set to `false` to skip mute sync for both new and existing rooms |
+| `bridge.tag_only_on_create`, `bridge.mute_only_on_create` | `false` | sync changes to tags and mute settings after room creation |
 | `network.sync.update_limit`, `create_limit` | `-1` | bridge all chats, not the latest N |
 | `network.max_member_count` | e.g. `1000` | don't bridge huge groups |
 | `bridge.permissions` | `'example.org': user` | who may use the bridge; settings of shared rooms are changed by `admin` only |

@@ -7,7 +7,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cenkalti/backoff/v4"
 	"github.com/go-faster/errors"
+	"github.com/gotd/neo"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap/zaptest"
 
@@ -21,8 +23,27 @@ import (
 	"go.mau.fi/mautrix-telegram/pkg/gotd/tgtest/services/config"
 )
 
+// Сервер должен отклонять ключ больше минуты, прежде чем клиент его заменит.
+// При повторном подключении переводим часы клиента без реального ожидания.
+const sessionRetryDelay = time.Minute + time.Second
+
+type sessionBackoff struct {
+	clock   *neo.Time
+	retries int
+}
+
+func (b *sessionBackoff) Reset() {}
+
+func (b *sessionBackoff) NextBackOff() time.Duration {
+	b.retries++
+	if b.retries == 2 {
+		b.clock.Travel(sessionRetryDelay)
+	}
+	return 0
+}
+
 func TestSessionHandle(t *testing.T) {
-	test := func(storage session.Storage, t *testing.T) error {
+	test := func(storage session.Storage, t *testing.T, retry *sessionBackoff) error {
 		log := zaptest.NewLogger(t)
 		defer func() { _ = log.Sync() }()
 
@@ -46,7 +67,7 @@ func TestSessionHandle(t *testing.T) {
 			}
 			defer g.Cancel()
 
-			client := telegram.NewClient(telegram.TestAppID, telegram.TestAppHash, telegram.Options{
+			opts := telegram.Options{
 				PublicKeys:     c.Keys(),
 				DC:             2,
 				DCList:         c.List(),
@@ -55,8 +76,14 @@ func TestSessionHandle(t *testing.T) {
 				Logger:         log.Named("client"),
 				SessionStorage: storage,
 				RetryInterval:  100 * time.Millisecond,
-			})
-
+			}
+			if retry != nil {
+				opts.Clock = retry.clock
+				opts.ReconnectionBackoff = func() backoff.BackOff {
+					return backoff.WithMaxRetries(retry, 2)
+				}
+			}
+			client := telegram.NewClient(telegram.TestAppID, telegram.TestAppHash, opts)
 			return client.Run(ctx, func(ctx context.Context) error {
 				return nil
 			})
@@ -71,7 +98,7 @@ func TestSessionHandle(t *testing.T) {
 	t.Run("Empty", func(t *testing.T) {
 		a := require.New(t)
 		storage := session.StorageMemory{}
-		a.NoError(test(&storage, t))
+		a.NoError(test(&storage, t, nil))
 
 		_, err := storage.Bytes(nil)
 		a.NoError(err, "Must create new session")
@@ -92,10 +119,12 @@ func TestSessionHandle(t *testing.T) {
 			AuthKeyID: authKey.ID[:],
 		}
 		a.NoError(loader.Save(context.Background(), was))
-		a.NoError(test(loader.Storage, t))
+		retry := &sessionBackoff{clock: neo.NewTime(time.Now().Add(-sessionRetryDelay))}
+		a.NoError(test(loader.Storage, t, retry))
+		a.Equal(2, retry.retries)
 
 		data, err := loader.Load(ctx)
 		a.NoError(err)
-		a.NotEqual(was, data, "Must regenerate session")
+		a.NotEqual(was.AuthKeyID, data.AuthKeyID, "Must regenerate session")
 	})
 }

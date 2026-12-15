@@ -26,5 +26,4 @@ jobs:
         run: go vet ./...
 
       - name: Test
-        # TestSessionHandle/Unknown times out on the upstream layer-234 snapshot too.
-        run: go test ./... -skip '^TestSessionHandle/Unknown$'
+        run: go test ./...

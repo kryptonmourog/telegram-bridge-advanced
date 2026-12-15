@@ -466,6 +466,8 @@ func (tc *TelegramClient) wrapFullChatInfo(ctx context.Context, portalID network
 					}
 				}
 			}
+		} else {
+			newAllowedReactions = []string{}
 		}
 		if ttl, ok := rfc.GetTTLPeriod(); ok {
 			info.Disappear = &database.DisappearingSetting{
@@ -856,7 +858,7 @@ func (tc *TelegramClient) getDMPowerLevels() *bridgev2.PowerLevelOverrides {
 }
 
 func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *bridgev2.MatrixSendError) bool {
-	if !errors.Is(sendErr.Err, mautrix.MForbidden) || !sendErr.Portal.Metadata.(*PortalMetadata).IsSuperGroup {
+	if !errors.Is(sendErr.Err, mautrix.MForbidden) {
 		return false
 	}
 	peerType, channelID, topicID, err := ids.ParsePortalID(sendErr.Portal.ID)
@@ -868,7 +870,7 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 		return false
 	}
 	senderType, userID, err := ids.ParseUserID(ghostID)
-	if err != nil {
+	if err != nil || ((senderType != ids.PeerTypeChannel || userID != channelID) && !sendErr.Portal.Metadata.(*PortalMetadata).IsSuperGroup) {
 		return false
 	}
 	checkKey := fmt.Sprintf("%s/%s", sendErr.Portal.ID, ghostID)
@@ -886,7 +888,9 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 		if err != nil {
 			log.Err(err).Msg("Failed to get power levels to check forbidden sender")
 			return false
-		} else if pl.GetUserLevel(sendErr.Intent.GetMXID()) >= max(pl.GetEventLevel(sendErr.EventType), pl.GetEventLevel(event.EventEncrypted)) {
+		}
+		requiredLevel := max(pl.GetEventLevel(sendErr.EventType), pl.GetEventLevel(event.EventEncrypted))
+		if pl.GetUserLevel(sendErr.Intent.GetMXID()) >= requiredLevel {
 			return false
 		}
 		info, err := tc.getChatInfo(ctx, sendErr.Portal)
@@ -894,9 +898,11 @@ func (tc *TelegramClient) HandleMatrixSendError(ctx context.Context, sendErr *br
 			log.Err(err).Msg("Failed to get chat info to check forbidden sender")
 			return false
 		}
-		log.Debug().Msg("Updating power levels after homeserver rejected channel message")
+		powerLevels := info.Members.PowerLevels
+		powerLevels.SetExtraUser(sendErr.Intent.GetMXID(), max(requiredLevel, powerLevels.ExtraUsers[sendErr.Intent.GetMXID()]))
+		log.Debug().Int("required_level", requiredLevel).Msg("Updating power levels after homeserver rejected channel message")
 		sendErr.Portal.UpdateInfo(ctx, &bridgev2.ChatInfo{
-			Members: &bridgev2.ChatMemberList{PowerLevels: info.Members.PowerLevels},
+			Members: &bridgev2.ChatMemberList{PowerLevels: powerLevels},
 		}, tc.userLogin, nil, time.Time{})
 		pl, err = tc.main.Bridge.Matrix.GetPowerLevels(ctx, sendErr.Portal.MXID)
 		if err != nil || pl.GetUserLevel(sendErr.Intent.GetMXID()) < max(pl.GetEventLevel(sendErr.EventType), pl.GetEventLevel(event.EventEncrypted)) {

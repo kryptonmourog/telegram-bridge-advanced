@@ -243,3 +243,32 @@ func TestForumTopicPagination(t *testing.T) {
 		require.True(t, topics[1].Closed)
 	}
 }
+
+func TestChannelReactionsAndButtonPermissions(t *testing.T) {
+	tc := &TelegramClient{main: &TelegramConnector{}, metadata: &UserLoginMetadata{}}
+	channel := &tg.Channel{ID: 42, Broadcast: true, Photo: &tg.ChatPhotoEmpty{}}
+	full := &tg.ChannelFull{ID: 42}
+	full.NotifySettings.SetMuteUntil(1950000000)
+	response := &tg.MessagesChatFull{FullChat: full, Chats: []tg.ChatClass{channel}}
+	meta := &PortalMetadata{AllowedReactions: []string{"👍"}}
+	portal := &bridgev2.Portal{Portal: &database.Portal{
+		PortalKey: networkid.PortalKey{ID: ids.MakePortalID(ids.PeerTypeChannel, 42)},
+		Metadata:  meta,
+	}}
+	ctx := t.Context()
+	info, _, err := tc.wrapFullChatInfo(ctx, portal.ID, response)
+	require.NoError(t, err)
+	info.ExtraUpdates(ctx, portal)
+	require.Equal(t, []string{}, meta.AllowedReactions)
+	require.Equal(t, event.CapLevelRejected, tc.GetCapabilities(ctx, portal).Reaction)
+	require.Equal(t, time.Unix(1950000000, 0), *info.UserLocal.MutedUntil)
+	// Номерные реакции в Matrix нужны для кнопок, даже когда Telegram запрещает реакции на пост.
+	require.Equal(t, *anyonePowerLevel, info.Members.PowerLevels.Events[event.EventReaction])
+	require.Equal(t, *postMessagesPowerLevel, *info.Members.PowerLevels.EventsDefault)
+
+	full.SetAvailableReactions(&tg.ChatReactionsAll{})
+	info, _, err = tc.wrapFullChatInfo(ctx, portal.ID, response)
+	require.NoError(t, err)
+	info.ExtraUpdates(ctx, portal)
+	require.Nil(t, meta.AllowedReactions)
+}
