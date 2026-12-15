@@ -138,12 +138,18 @@ func TestCommunityFullMute(t *testing.T) {
 	tc := &TelegramClient{main: &TelegramConnector{}, metadata: &UserLoginMetadata{}}
 	tc.main.Config.BridgeCommunities = true
 	full := &tg.CommunityFull{ID: 42}
+	community := &tg.Community{ID: 42, Photo: &tg.ChatPhotoEmpty{}}
 	response := &tg.MessagesChatFull{
 		FullChat: full,
-		Chats:    []tg.ChatClass{&tg.Community{ID: 42, Photo: &tg.ChatPhotoEmpty{}}},
+		Chats:    []tg.ChatClass{community},
 	}
 	key := ids.MakePortalID(ids.PeerTypeChannel, 42)
-	chatInfo, _, err := tc.wrapFullChatInfo(t.Context(), key, response)
+	portal := &bridgev2.Portal{Portal: &database.Portal{PortalKey: networkid.PortalKey{ID: key}}}
+	evt := tc.channelUpdateResync(portal.PortalKey, nil, community)
+	chatInfo, err := evt.GetChatInfo(t.Context(), portal)
+	require.NoError(t, err)
+	require.Nil(t, chatInfo)
+	chatInfo, _, err = tc.fullChatInfoForPortal(t.Context(), portal, response)
 	require.NoError(t, err)
 	require.Nil(t, chatInfo.UserLocal)
 
@@ -155,8 +161,7 @@ func TestCommunityFullMute(t *testing.T) {
 
 	defaultUntil := time.Unix(1950000000, 0)
 	tc.notifyDefaults.set(notifyChats, defaultUntil)
-	tc.notifyDefaults.fetched = true
-	chatInfo, _, err = tc.wrapFullChatInfo(t.Context(), key, response)
+	chatInfo, _, err = tc.fullChatInfoForPortal(t.Context(), portal, response)
 	require.NoError(t, err)
 	require.Equal(t, defaultUntil, *chatInfo.UserLocal.MutedUntil)
 

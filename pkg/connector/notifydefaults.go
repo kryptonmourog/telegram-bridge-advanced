@@ -44,16 +44,17 @@ const (
 )
 
 type notifyDefaults struct {
-	lock    sync.RWMutex
-	fetched bool
-	muted   map[notifyKind]time.Time
+	lock      sync.RWMutex
+	muted     map[notifyKind]time.Time
+	fetchLock [len(defaultNotifyPeers)]sync.Mutex
 }
 
 func (nd *notifyDefaults) get(kind notifyKind) (time.Time, bool) {
 	nd.lock.RLock()
 	defer nd.lock.RUnlock()
-	// ok means the defaults were fetched; a kind without a value isn't muted.
-	return nd.muted[kind], nd.fetched
+	// Нулевое время означает включённые уведомления, отсутствие ключа — неизвестную настройку.
+	until, ok := nd.muted[kind]
+	return until, ok
 }
 
 func (nd *notifyDefaults) set(kind notifyKind, until time.Time) {
@@ -72,25 +73,32 @@ func muteUntilFromSettings(settings tg.PeerNotifySettings) (time.Time, bool) {
 	return time.Time{}, false
 }
 
-// fetchNotifyDefaults gets the default notification settings of the three kinds of chats.
+var defaultNotifyPeers = [...]tg.InputNotifyPeerClass{
+	notifyUsers:      &tg.InputNotifyUsers{},
+	notifyChats:      &tg.InputNotifyChats{},
+	notifyBroadcasts: &tg.InputNotifyBroadcasts{},
+}
+
 func (tc *TelegramClient) fetchNotifyDefaults(ctx context.Context) {
-	peers := map[notifyKind]tg.InputNotifyPeerClass{
-		notifyUsers:      &tg.InputNotifyUsers{},
-		notifyChats:      &tg.InputNotifyChats{},
-		notifyBroadcasts: &tg.InputNotifyBroadcasts{},
+	for kind := range defaultNotifyPeers {
+		tc.fetchNotifyDefault(ctx, notifyKind(kind), true)
 	}
-	for kind, peer := range peers {
-		settings, err := tc.client.API().AccountGetNotifySettings(ctx, peer)
-		if err != nil {
-			zerolog.Ctx(ctx).Err(err).Int("kind", int(kind)).Msg("Failed to get default notification settings")
-			return
-		}
-		until, _ := muteUntilFromSettings(*settings)
-		tc.notifyDefaults.set(kind, until)
+}
+
+func (tc *TelegramClient) fetchNotifyDefault(ctx context.Context, kind notifyKind, refresh bool) {
+	nd := &tc.notifyDefaults
+	nd.fetchLock[kind].Lock()
+	defer nd.fetchLock[kind].Unlock()
+	if _, known := nd.get(kind); known && !refresh {
+		return
 	}
-	tc.notifyDefaults.lock.Lock()
-	tc.notifyDefaults.fetched = true
-	tc.notifyDefaults.lock.Unlock()
+	settings, err := tc.client.API().AccountGetNotifySettings(ctx, defaultNotifyPeers[kind])
+	if err != nil {
+		zerolog.Ctx(ctx).Err(err).Int("kind", int(kind)).Msg("Failed to get default notification settings")
+		return
+	}
+	until, _ := muteUntilFromSettings(*settings)
+	nd.set(kind, until)
 }
 
 // notifyKindOfPeer tells which default applies to a chat; chats is used to tell channels from groups.
