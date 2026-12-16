@@ -551,8 +551,11 @@ func (tc *TelegramClient) markOwnMessageRead(ctx context.Context, portal *bridge
 	if err != nil || last == nil || last.MXID == "" {
 		return
 	}
-	if privateIntent, ok := dp.(bridgev2.PrivateReadingMatrixAPI); ok && tc.main.UsePrivateReceipts(portal) {
-		err = privateIntent.MarkPrivateRead(ctx, portal.MXID, last.MXID, "")
+	if tc.main.UsePrivateReceipts(portal) {
+		if last.HasFakeMXID() || last.Room != portal.PortalKey {
+			return
+		}
+		err = portal.MarkPrivateRead(ctx, dp, last.MXID, "")
 	} else {
 		err = dp.MarkRead(ctx, portal.MXID, last.MXID, time.Now())
 	}
