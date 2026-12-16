@@ -17,6 +17,9 @@
 package main
 
 import (
+	"regexp"
+	"strings"
+
 	"maunium.net/go/mautrix/bridgev2/matrix/mxmain"
 
 	"go.mau.fi/mautrix-telegram/pkg/connector"
@@ -41,8 +44,27 @@ var m = mxmain.BridgeMain{
 	Connector: c,
 }
 
+var forkTag = regexp.MustCompile(`^v0\.([0-9]{2})([0-9]{2})\.(0|[1-9][0-9]*)-adv\.[1-9][0-9]*$`)
+
+func applyForkVersion(br *mxmain.BridgeMain, tag string) {
+	parts := forkTag.FindStringSubmatch(tag)
+	if parts == nil {
+		return
+	}
+	base := parts[1] + "." + parts[2] + "." + parts[3]
+	if base != br.Version && base != br.Version+".0" {
+		return
+	}
+	// progver сравнивает календарную версию без суффикса форка.
+	// Для своего выпуска передаём полную версию в формате git-тега.
+	br.SemCalVer = false
+	br.Version = strings.TrimPrefix(tag, "v")
+	br.URL = "https://github.com/kryptonmourog/telegram-bridge-advanced"
+}
+
 func main() {
 	versionWithoutCommit := m.Version
+	applyForkVersion(&m, Tag)
 	m.PostInit = func() {
 		if c.Config.DeviceInfo.AppVersion == "auto" {
 			c.Config.DeviceInfo.AppVersion = versionWithoutCommit

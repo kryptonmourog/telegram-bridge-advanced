@@ -1,8 +1,8 @@
-.editorconfig
 *.png
-*.md
+FOLDER_SPACES.md
+devtools
 logs
 start
 config.yaml
 registration.yaml
-*.db
+*.db*
